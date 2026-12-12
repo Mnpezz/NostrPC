@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import {
   Clock,
+  Copy,
   Download,
   Edit3,
   FolderInput,
@@ -22,6 +23,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+import type { GroupDocItem } from "../../core/sharing/groupDocs";
 import type { SharedFileItem } from "../../core/sharing/sharing";
 import { getProfileLabel } from "../../nostr/social/contacts";
 
@@ -29,10 +31,12 @@ export function FileInspector({
   file,
   onEditFile,
   onOpenSharedDoc,
+  onOpenGroupDoc,
 }: {
   file: FileRecord;
   onEditFile?: (file: FileRecord) => void;
   onOpenSharedDoc?: (item: SharedFileItem) => void;
+  onOpenGroupDoc?: (groupDoc: GroupDocItem) => void;
 }) {
   const {
     allFolders,
@@ -43,9 +47,11 @@ export function FileInspector({
     uploadNewVersion,
     renameFile,
     moveFile,
+    duplicateFile,
     restoreVersion,
     trashFile,
     shareFileWithUser,
+    shareAsGroupDoc,
     publishDriveFileToNostr,
   } = useNostrPCStore();
 
@@ -141,7 +147,9 @@ export function FileInspector({
           className="w-full flex items-center justify-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-3 py-2 text-xs font-medium text-indigo-200 cursor-pointer"
         >
           <Users className="h-3.5 w-3.5" />
-          Share with Collaborator (NIP-44)
+          {isTextEditable
+            ? "Share as Group Doc (Multi-Person)"
+            : "Share with Collaborator (NIP-44)"}
         </button>
 
         {sharing && (
@@ -149,11 +157,28 @@ export function FileInspector({
             onSubmit={async (e) => {
               e.preventDefault();
               if (!shareRecipient.trim()) return;
-              const shared = await shareFileWithUser(file, shareRecipient, sharePermission);
-              if (shared) {
-                setSharing(false);
-                setShareRecipient("");
-                onOpenSharedDoc?.(shared);
+              if (isTextEditable) {
+                const groupDoc = await shareAsGroupDoc(
+                  file,
+                  shareRecipient,
+                  sharePermission,
+                );
+                if (groupDoc) {
+                  setSharing(false);
+                  setShareRecipient("");
+                  onOpenGroupDoc?.(groupDoc);
+                }
+              } else {
+                const shared = await shareFileWithUser(
+                  file,
+                  shareRecipient,
+                  sharePermission,
+                );
+                if (shared) {
+                  setSharing(false);
+                  setShareRecipient("");
+                  onOpenSharedDoc?.(shared);
+                }
               }
             }}
             className="rounded-lg border border-slate-700 bg-slate-950/80 p-3 space-y-2 text-xs"
@@ -313,8 +338,18 @@ export function FileInspector({
 
           <button
             type="button"
+            onClick={() => void duplicateFile(file.id)}
+            title="Create an independent copy in this folder (great for sharing without touching the original)"
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 hover:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 cursor-pointer"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            Make a Copy
+          </button>
+
+          <button
+            type="button"
             onClick={() => void trashFile(file.id)}
-            className="flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1.5 text-xs text-rose-300 cursor-pointer"
+            className="col-span-2 flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1.5 text-xs text-rose-300 cursor-pointer"
           >
             <Trash2 className="h-3.5 w-3.5" />
             Trash

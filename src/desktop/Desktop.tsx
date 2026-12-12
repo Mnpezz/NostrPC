@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import type { FileRecord } from "../core/types";
 import type { SharedFileItem } from "../core/sharing/sharing";
+import type { GroupDocItem } from "../core/sharing/groupDocs";
 import type { NostrMediaItem, NostrNoteItem } from "../nostr/social/feed";
 import { useNostrPCStore, type ActiveView } from "../state/useNostrPCStore";
 import { ExplorerApp } from "../applications/explorer/ExplorerApp";
@@ -30,6 +31,7 @@ import { DriveNoteEditorWindow } from "./DriveNoteEditorWindow";
 import { ContactsWindow } from "./ContactsWindow";
 import { PublicPCWindow } from "./PublicPCWindow";
 import { SharedDocEditorWindow } from "./SharedDocEditorWindow";
+import { GroupDocEditorWindow } from "./GroupDocEditorWindow";
 
 type DesktopWindow =
   | {
@@ -67,6 +69,16 @@ type DesktopWindow =
       type: "shared_doc";
       title: string;
       item: SharedFileItem;
+      zIndex: number;
+      minimized: boolean;
+      pos: { x: number; y: number };
+      size: { w: number; h: number };
+    }
+  | {
+      id: string;
+      type: "group_doc";
+      title: string;
+      groupDoc: GroupDocItem;
       zIndex: number;
       minimized: boolean;
       pos: { x: number; y: number };
@@ -112,6 +124,7 @@ export function Desktop() {
     nostrMedia,
     deletions,
     sharedFiles,
+    groupDocs,
     busyMessage,
     setActiveView,
     openFolder,
@@ -299,6 +312,36 @@ export function Desktop() {
     });
   };
 
+  const openGroupDoc = (groupDoc: GroupDocItem) => {
+    setStartOpen(false);
+    const winId = `group-doc-${groupDoc.groupId}`;
+    const z = nextZ();
+    setWindows((prev) => {
+      const existing = prev.find((w) => w.id === winId);
+      if (existing) {
+        return prev.map((w) =>
+          w.id === winId
+            ? { ...w, groupDoc, title: `${groupDoc.fileName} — Group Doc`, zIndex: z, minimized: false }
+            : w,
+        );
+      }
+      const offset = (prev.length % 5) * 24;
+      return [
+        ...prev,
+        {
+          id: winId,
+          type: "group_doc",
+          title: `${groupDoc.fileName} — Group Doc`,
+          groupDoc,
+          zIndex: z,
+          minimized: false,
+          pos: { x: 96 + offset, y: 36 + offset },
+          size: { w: 980, h: 580 },
+        },
+      ];
+    });
+  };
+
   const openContacts = () => {
     setStartOpen(false);
     const winId = "contacts-main";
@@ -397,7 +440,7 @@ export function Desktop() {
     },
     {
       id: "app-shared",
-      label: `Shared Docs (${sharedFiles.length})`,
+      label: `Shared Docs (${groupDocs.length + sharedFiles.length})`,
       icon: <Users className="h-5 w-5 text-indigo-300" />,
       onClick: () => openExplorerTo("shared"),
     },
@@ -468,6 +511,8 @@ export function Desktop() {
               <Lock className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
             ) : win.type === "shared_doc" ? (
               <MessageSquare className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
+            ) : win.type === "group_doc" ? (
+              <Users className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
             ) : win.type === "contacts" || win.type === "public_pc" ? (
               <Monitor className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
             ) : (
@@ -490,6 +535,7 @@ export function Desktop() {
               onNewDriveNote={(folderId) => openDriveNoteEditor(null, folderId)}
               onEditDriveFile={(file) => openDriveNoteEditor(file, file.parentId)}
               onOpenSharedDoc={(item) => openSharedDoc(item)}
+              onOpenGroupDoc={(doc) => openGroupDoc(doc)}
             />
           )}
           {win.type === "notepad" && (
@@ -504,6 +550,9 @@ export function Desktop() {
           )}
           {win.type === "shared_doc" && (
             <SharedDocEditorWindow initialItem={win.item} />
+          )}
+          {win.type === "group_doc" && (
+            <GroupDocEditorWindow initialGroupDoc={win.groupDoc} />
           )}
           {win.type === "contacts" && (
             <ContactsWindow onOpenPublicPC={openPublicPC} />

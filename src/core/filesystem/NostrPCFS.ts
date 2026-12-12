@@ -619,6 +619,57 @@ export class NostrPCFS {
     return this.mutateFileMetadata(fileId, (f) => ({ ...f, parentId: newParentId }));
   }
 
+  /**
+   * Creates an independent copy of an existing file with a brand-new logical
+   * file ID and fresh encryption key so the copy can be edited or shared
+   * without affecting the original.
+   */
+  async duplicateFile(
+    fileId: string,
+    targetParentId?: string,
+  ): Promise<OperationHandle<FileRecord>> {
+    const vault = this.requireVault();
+    const existing = await this.db.files.get(fileId);
+    if (!existing || existing.pubkey !== vault.pubkey) {
+      throw new Error(`File not found: ${fileId}`);
+    }
+
+    const parentId = targetParentId ?? existing.parentId;
+    const bytes = await this.downloadFile(fileId);
+
+    const siblings = await this.db.files
+      .where("parentId")
+      .equals(parentId)
+      .filter((f) => f.pubkey === vault.pubkey && f.status === "active")
+      .toArray();
+    const siblingNames = new Set(siblings.map((f) => f.name.toLowerCase()));
+
+    const dotIdx = existing.name.lastIndexOf(".");
+    const hasExt = dotIdx > 0 && dotIdx < existing.name.length - 1;
+    const base = hasExt ? existing.name.slice(0, dotIdx) : existing.name;
+    const ext = hasExt ? existing.name.slice(dotIdx) : "";
+
+    let copyName = `${base} (Copy)${ext}`;
+    let counter = 2;
+    while (siblingNames.has(copyName.toLowerCase())) {
+      copyName = `${base} (Copy ${counter})${ext}`;
+      counter++;
+    }
+
+    return this.createFile(
+      parentId,
+      {
+        name: copyName,
+        mimeType: existing.mimeType,
+        bytes,
+      },
+      {
+        visibility: existing.visibility,
+        tags: [...existing.tags],
+      },
+    );
+  }
+
   async setFileTags(fileId: string, tags: string[]): Promise<OperationHandle<FileRecord>> {
     const cleaned = Array.from(new Set(tags.map((t) => t.trim()).filter(Boolean)));
     return this.mutateFileMetadata(fileId, (f) => ({ ...f, tags: cleaned }));

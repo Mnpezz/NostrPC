@@ -75,6 +75,7 @@ export function Sidebar() {
     nostrReposts,
     nostrMedia,
     sharedFiles,
+    groupDocs,
   } = useNostrPCStore();
 
   const rootFolder = allFolders.find((f) => f.id === vault?.rootFolderId);
@@ -84,6 +85,7 @@ export function Sidebar() {
   const connectedRelays = relays.filter((r) => r.status === "connected").length;
   const rootNotesCount = nostrNotes.filter((n) => !n.isReply).length;
   const repliesCount = nostrNotes.filter((n) => n.isReply).length;
+  const totalSharedCount = groupDocs.length + sharedFiles.length;
 
   return (
     <aside className="w-60 shrink-0 border-r border-slate-800 bg-slate-900/60 flex flex-col justify-between p-3 select-none">
@@ -114,13 +116,13 @@ export function Sidebar() {
               <Users className="h-4 w-4 text-indigo-400" />
               Shared Docs
               <InfoTip
-                title="Shared Documents"
-                description="Encrypted documents shared with collaborators via NIP-44 key wrapping. Open any shared doc to edit and chat side-by-side."
+                title="Shared & Group Documents"
+                description="Multi-person encrypted documents & group chats. Share a file with multiple people to collaborate in one shared room."
               />
             </span>
-            {sharedFiles.length > 0 && (
+            {totalSharedCount > 0 && (
               <span className="text-xs rounded-full bg-indigo-500/20 text-indigo-300 px-2 py-0.5">
-                {sharedFiles.length}
+                {totalSharedCount}
               </span>
             )}
           </div>

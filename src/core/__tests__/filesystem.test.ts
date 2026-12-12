@@ -391,4 +391,40 @@ describe("NostrPCFS Core Filesystem Engine", () => {
     const dl2 = await fs.downloadFile(file2.id);
     expect(new TextDecoder().decode(dl2)).toBe("shared public document");
   });
+
+  it("duplicates a file into an independent copy with incremented naming", async () => {
+    const sk = generateSecretKey();
+    const { fs } = createDevice(sk);
+    const vault = await fs.unlockVault({
+      defaultRelays: RELAYS,
+      defaultBlossomServers: BLOSSOM,
+      createStarterFolders: false,
+    });
+
+    const original = (
+      await fs.createFile(
+        vault.rootFolderId,
+        {
+          name: "roadmap.md",
+          bytes: new TextEncoder().encode("# Original Plan"),
+          mimeType: "text/markdown",
+        },
+        { visibility: "private" },
+      )
+    ).result!;
+
+    const copy1 = (await fs.duplicateFile(original.id)).result!;
+    const copy2 = (await fs.duplicateFile(original.id)).result!;
+
+    expect(copy1.id).not.toBe(original.id);
+    expect(copy1.name).toBe("roadmap (Copy).md");
+    expect(copy2.name).toBe("roadmap (Copy 2).md");
+
+    // Editing copy1 must not modify the original
+    await fs.updateFile(copy1.id, {
+      bytes: new TextEncoder().encode("# Shared Copy Edits"),
+    });
+    expect(new TextDecoder().decode(await fs.downloadFile(original.id))).toBe("# Original Plan");
+    expect(new TextDecoder().decode(await fs.downloadFile(copy1.id))).toBe("# Shared Copy Edits");
+  });
 });

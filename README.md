@@ -16,9 +16,9 @@
 
 NostrPC reimagines Nostr not as another social media feed, but as a **sovereign desktop OS in the browser**:
 
-- **Desktop OS Shell** — Draggable, maximizable, minimizable windows, Start Menu, and a quick-launch bottom Taskbar.
-- **My Drive (Encrypted Cloud Filesystem)** — Create folders, write **encrypted personal notes** (`.md`/`.txt`), upload any file with per-file privacy (`Private`, `Shared`, `Public`), and browse immutable version history with one-click restore.
-- **Shared Encrypted Docs + Side-by-Side Chat** — Share any Drive file with a collaborator via **NIP-44 key wrapping** (no blob re-upload). Both users can open the document, edit & save new versions independently, and chat end-to-end encrypted right beside the text editor.
+- **Desktop OS Shell (Installable PWA)** — Draggable, maximizable, minimizable windows, Start Menu, and a quick-launch bottom Taskbar. Installable as a standalone web app via `manifest.webmanifest`.
+- **My Drive (Encrypted Cloud Filesystem)** — Create folders, write **encrypted personal notes** (`.md`/`.txt`), upload any file with per-file privacy (`Private`, `Shared`, `Public`), publish private drafts or Blossom photos straight to Nostr, and browse immutable version history with one-click restore.
+- **Multi-Person Encrypted Group Docs & Group Chat** — Share any Drive text/markdown file with 2, 3, or more collaborators using a shared **AES-256-GCM `DocGroupKey`** wrapped per member via **NIP-44**. Add new members anytime via **+ Add Member** without creating duplicate files; everyone edits the same document with smart 5s auto-sync (never overwriting unsaved local edits) and chats in a side-by-side encrypted group chat.
 - **Contacts & Public PCs** — Browse your Nostr follows (`Kind 3` + `Kind 0`) or paste any `npub1…` to open a read-only **Public PC** window showing their public Drive files, Notes, and Media Gallery.
 - **Nostr Library (Public Virtual Folders)** — Projects your existing Nostr activity directly into familiar OS folders:
   - **Notes** (`Kind 1` root posts & `Kind 30023` long-form articles as `.txt`/`.md` files that open in Notepad)

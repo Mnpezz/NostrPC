@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
+  Copy,
   FilePlus2,
   FileText,
   Folder,
@@ -22,6 +23,7 @@ import { Sidebar } from "./Sidebar";
 import { FileInspector } from "./FileInspector";
 import { UploadModal } from "./UploadModal";
 import type { NostrMediaItem, NostrNoteItem } from "../../nostr/social/feed";
+import type { GroupDocItem } from "../../core/sharing/groupDocs";
 import type { SharedFileItem } from "../../core/sharing/sharing";
 import { ShadowFilesView } from "./ShadowFilesView";
 import { NetworkView } from "./NetworkView";
@@ -43,6 +45,7 @@ export interface ExplorerAppProps {
   onNewDriveNote?: (parentFolderId: string) => void;
   onEditDriveFile?: (file: FileRecord) => void;
   onOpenSharedDoc?: (item: SharedFileItem) => void;
+  onOpenGroupDoc?: (groupDoc: GroupDocItem) => void;
 }
 
 export function ExplorerApp({
@@ -52,6 +55,7 @@ export function ExplorerApp({
   onNewDriveNote,
   onEditDriveFile,
   onOpenSharedDoc,
+  onOpenGroupDoc,
 }: ExplorerAppProps = {}) {
   const {
     vault,
@@ -73,6 +77,7 @@ export function ExplorerApp({
     syncNow,
     createFolder,
     uploadFile,
+    duplicateFile,
     restoreFromTrash,
     permanentlyDeleteFile,
     resolveConflict,
@@ -336,6 +341,7 @@ export function ExplorerApp({
                         <th className="py-2.5 px-4 font-medium">Privacy</th>
                         <th className="py-2.5 px-4 font-medium">Size</th>
                         <th className="py-2.5 px-4 font-medium">Modified</th>
+                        <th className="py-2.5 px-4 font-medium text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
@@ -357,6 +363,7 @@ export function ExplorerApp({
                           <td className="py-2.5 px-4 text-xs text-slate-400">
                             {new Date(folder.updatedAt).toLocaleString()}
                           </td>
+                          <td className="py-2.5 px-4 text-right text-xs text-slate-600">—</td>
                         </tr>
                       ))}
 
@@ -398,6 +405,20 @@ export function ExplorerApp({
                             </td>
                             <td className="py-2.5 px-4 text-xs text-slate-400">
                               {new Date(file.updatedAt).toLocaleString()}
+                            </td>
+                            <td className="py-2.5 px-4 text-right">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void duplicateFile(file.id);
+                                }}
+                                title="Create an independent copy in this folder"
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/70 hover:bg-slate-800 px-2 py-1 text-[11px] text-slate-300 cursor-pointer"
+                              >
+                                <Copy className="h-3 w-3" />
+                                Copy
+                              </button>
                             </td>
                           </tr>
                         );
@@ -471,7 +492,10 @@ export function ExplorerApp({
           )}
 
           {activeView === "shared" && (
-            <SharedWithMeView onOpenSharedDoc={onOpenSharedDoc} />
+            <SharedWithMeView
+              onOpenSharedDoc={onOpenSharedDoc}
+              onOpenGroupDoc={onOpenGroupDoc}
+            />
           )}
           {activeView === "notes" && <NotesView mode="notes" onOpenNote={onOpenNote} />}
           {activeView === "replies" && <NotesView mode="replies" onOpenNote={onOpenNote} />}
@@ -534,6 +558,7 @@ export function ExplorerApp({
             file={selectedFile}
             onEditFile={onEditDriveFile}
             onOpenSharedDoc={onOpenSharedDoc}
+            onOpenGroupDoc={onOpenGroupDoc}
           />
         )}
       </div>

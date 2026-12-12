@@ -68,6 +68,22 @@ import {
   type ShareGrantPayload,
 } from "../core/sharing/sharing";
 import {
+  createGroupChatEvent,
+  createGroupDocRevisionEvent,
+  createGroupInviteEvent,
+  decodeGroupChatEvent,
+  decodeGroupDocRevisionEvent,
+  decodeGroupInviteEvent,
+  generateGroupKeyBase64,
+  GROUP_CHAT_TAG_PREFIX,
+  GROUP_DOC_TAG_PREFIX,
+  GROUP_INVITE_TAG,
+  type GroupChatMessage,
+  type GroupDocItem,
+  type GroupDocRevision,
+  type GroupInvitePayload,
+} from "../core/sharing/groupDocs";
+import {
   base64ToBytes,
   bytesToBase64,
   decryptBlobEnvelope,
@@ -126,10 +142,11 @@ interface NostrPCStore {
   loadingFeed: boolean;
   lastFeedReport: Array<{ url: string; count: number; error?: string }>;
 
-  // v0.4 Contacts & Shared Collaboration
+  // v0.4/v0.5 Contacts, Shared Collaboration & Multi-Person Group Docs
   contacts: ContactProfile[];
   loadingContacts: boolean;
   sharedFiles: SharedFileItem[];
+  groupDocs: GroupDocItem[];
   loadingShared: boolean;
 
   // UI feedback
@@ -182,6 +199,26 @@ interface NostrPCStore {
     options?: { caption?: string; overrideText?: string },
   ) => Promise<void>;
 
+  // v0.5 Multi-Person Group Docs & Group Chat
+  loadGroupDocs: () => Promise<void>;
+  shareAsGroupDoc: (
+    file: FileRecord,
+    recipientInput: string,
+    permission: "read" | "edit",
+  ) => Promise<GroupDocItem | null>;
+  addGroupDocMember: (
+    groupDoc: GroupDocItem,
+    newMemberInput: string,
+  ) => Promise<GroupDocItem | null>;
+  fetchLatestGroupDocRevision: (groupDoc: GroupDocItem) => Promise<GroupDocRevision | null>;
+  saveGroupDocRevision: (
+    groupDoc: GroupDocItem,
+    newContent: string,
+    nextRevision: number,
+  ) => Promise<GroupDocRevision | null>;
+  fetchGroupChat: (groupDoc: GroupDocItem) => Promise<GroupChatMessage[]>;
+  sendGroupChat: (groupDoc: GroupDocItem, text: string) => Promise<GroupChatMessage | null>;
+
   // Filesystem mutations
   createFolder: (name: string, visibility: Visibility) => Promise<void>;
   renameFolder: (folderId: string, newName: string) => Promise<void>;
@@ -190,6 +227,7 @@ interface NostrPCStore {
   downloadFile: (file: FileRecord, versionId?: string) => Promise<void>;
   renameFile: (fileId: string, newName: string) => Promise<void>;
   moveFile: (fileId: string, newParentId: string) => Promise<void>;
+  duplicateFile: (fileId: string) => Promise<FileRecord | null>;
   restoreVersion: (fileId: string, versionId: string) => Promise<void>;
 
   // Trash & Shadow Files
@@ -264,10 +302,11 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       await get().refreshAll();
       showToast("Vault unlocked");
 
-      // Load existing Nostr notes, NIP-65 relays, BUD-03 servers, contacts, shared files & media in background
+      // Load existing Nostr notes, NIP-65 relays, BUD-03 servers, contacts, shared/group docs & media in background
       void get().loadNostrNotesAndMedia();
       void get().loadContacts();
       void get().loadSharedFiles();
+      void get().loadGroupDocs();
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -307,6 +346,7 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
     contacts: [],
     loadingContacts: false,
     sharedFiles: [],
+    groupDocs: [],
     loadingShared: false,
 
     busyMessage: null,
@@ -348,6 +388,7 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         contacts: [],
         loadingContacts: false,
         sharedFiles: [],
+        groupDocs: [],
         loadingShared: false,
         error: null,
         toast: null,
@@ -563,6 +604,27 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         showToast("File moved");
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    duplicateFile: async (fileId) => {
+      const { fs } = get();
+      if (!fs) return null;
+      set({ busyMessage: "Creating copy...", error: null });
+      try {
+        const handle = await fs.duplicateFile(fileId);
+        const copy = handle.result ?? null;
+        await get().refreshAll();
+        if (copy) {
+          await get().selectFile(copy.id);
+          showToast(`Created copy "${copy.name}"`);
+        }
+        return copy;
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
       } finally {
         set({ busyMessage: null });
       }
@@ -1672,6 +1734,287 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         set({ error: err instanceof Error ? err.message : String(err) });
       } finally {
         set({ busyMessage: null });
+      }
+    },
+
+    loadGroupDocs: async () => {
+      const { vault, signer, relaySync } = get();
+      if (!vault || !signer || !relaySync) return;
+      set({ loadingShared: true });
+      try {
+        const [incoming, outgoing] = await Promise.all([
+          relaySync.fetchEvents(vault.pubkey, {
+            kinds: [NOSTRPC_EVENT_KIND],
+            "#p": [vault.pubkey],
+            "#t": [GROUP_INVITE_TAG],
+            limit: 100,
+          }),
+          relaySync.fetchEvents(vault.pubkey, {
+            authors: [vault.pubkey],
+            kinds: [NOSTRPC_EVENT_KIND],
+            "#t": [GROUP_INVITE_TAG],
+            limit: 100,
+          }),
+        ]);
+
+        const seen = new Set<string>();
+        const combined = [...incoming.events, ...outgoing.events].filter((ev) => {
+          if (seen.has(ev.id)) return false;
+          seen.add(ev.id);
+          return true;
+        });
+
+        const byGroupId = new Map<string, GroupDocItem>();
+        for (const ev of combined) {
+          const decoded = await decodeGroupInviteEvent(signer, vault.pubkey, ev);
+          if (!decoded) continue;
+          const prev = byGroupId.get(decoded.groupId);
+          if (
+            !prev ||
+            decoded.updatedAt > prev.updatedAt ||
+            decoded.members.length > prev.members.length
+          ) {
+            // Merge member lists so no member is dropped across updates
+            const mergedMembers = Array.from(
+              new Set([...(prev?.members ?? []), ...decoded.members]),
+            );
+            byGroupId.set(decoded.groupId, { ...decoded, members: mergedMembers });
+          }
+        }
+
+        set({
+          groupDocs: Array.from(byGroupId.values()).sort((a, b) => b.updatedAt - a.updatedAt),
+        });
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ loadingShared: false });
+      }
+    },
+
+    shareAsGroupDoc: async (file, recipientInput, permission) => {
+      const { vault, signer, fs, relaySync, groupDocs } = get();
+      if (!vault || !signer || !fs || !relaySync) return null;
+
+      // If this Drive file already has an active Group Doc, just add the new member to IT!
+      const existing = groupDocs.find(
+        (g) => g.fileId === file.id && g.ownerPubkey === vault.pubkey,
+      );
+      if (existing) {
+        return get().addGroupDocMember(existing, recipientInput);
+      }
+
+      set({ busyMessage: `Creating encrypted group doc for "${file.name}"...`, error: null });
+      try {
+        const recipientPubkey = resolvePubkeyInput(recipientInput);
+        if (recipientPubkey === vault.pubkey) {
+          throw new Error("You cannot share a group doc with yourself");
+        }
+
+        const initialText = new TextDecoder().decode(await fs.downloadFile(file.id));
+        const groupId = crypto.randomUUID();
+        const groupKeyBase64 = generateGroupKeyBase64();
+        const now = Date.now();
+        const members = [vault.pubkey, recipientPubkey];
+
+        // 1. Publish initial rev 1 encrypted with the shared DocGroupKey
+        const rev1Event = await createGroupDocRevisionEvent(signer, groupKeyBase64, {
+          type: "group_doc_rev",
+          groupId,
+          revision: 1,
+          content: initialText,
+          updatedBy: vault.pubkey,
+          updatedAt: now,
+        });
+        await relaySync.enqueueAndPublish(vault.pubkey, rev1Event);
+
+        // 2. Publish NIP-44 wrapped GroupInvitePayload for BOTH owner (self) and recipient
+        const invitePayload: GroupInvitePayload = {
+          type: "group_invite",
+          groupId,
+          fileId: file.id,
+          fileName: file.name,
+          mimeType: file.mimeType,
+          ownerPubkey: vault.pubkey,
+          groupKeyBase64,
+          members,
+          permission,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        const [selfInviteEv, peerInviteEv] = await Promise.all([
+          createGroupInviteEvent(signer, invitePayload, vault.pubkey),
+          createGroupInviteEvent(signer, invitePayload, recipientPubkey),
+        ]);
+
+        await Promise.all([
+          relaySync.enqueueAndPublish(vault.pubkey, selfInviteEv),
+          relaySync.enqueueAndPublish(vault.pubkey, peerInviteEv),
+        ]);
+
+        const created: GroupDocItem = { ...invitePayload, eventId: selfInviteEv.id };
+        set((state) => ({
+          groupDocs: [created, ...state.groupDocs.filter((g) => g.groupId !== groupId)],
+        }));
+
+        showToast(`Created Group Doc "${file.name}" (2 members)`);
+        return created;
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    addGroupDocMember: async (groupDoc, newMemberInput) => {
+      const { vault, signer, relaySync } = get();
+      if (!vault || !signer || !relaySync) return null;
+
+      set({ busyMessage: `Adding collaborator to "${groupDoc.fileName}"...`, error: null });
+      try {
+        const newMemberPubkey = resolvePubkeyInput(newMemberInput);
+        if (groupDoc.members.includes(newMemberPubkey)) {
+          showToast("User is already a member of this group doc");
+          return groupDoc;
+        }
+
+        const updatedMembers = [...groupDoc.members, newMemberPubkey];
+        const updatedPayload: GroupInvitePayload = {
+          ...groupDoc,
+          members: updatedMembers,
+          updatedAt: Date.now(),
+        };
+
+        // Wrap and publish updated invite to the new member + existing members
+        await Promise.all(
+          updatedMembers.map(async (pk) => {
+            const ev = await createGroupInviteEvent(signer, updatedPayload, pk);
+            await relaySync.enqueueAndPublish(vault.pubkey, ev);
+          }),
+        );
+
+        const updated: GroupDocItem = { ...groupDoc, ...updatedPayload };
+        set((state) => ({
+          groupDocs: [
+            updated,
+            ...state.groupDocs.filter((g) => g.groupId !== updated.groupId),
+          ],
+        }));
+
+        showToast(`Added collaborator (${updatedMembers.length} total members)`);
+        return updated;
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    fetchLatestGroupDocRevision: async (groupDoc) => {
+      const { vault, relaySync } = get();
+      if (!vault || !relaySync) return null;
+
+      const res = await relaySync.fetchEvents(vault.pubkey, {
+        kinds: [NOSTRPC_EVENT_KIND],
+        "#t": [`${GROUP_DOC_TAG_PREFIX}${groupDoc.groupId}`],
+        limit: 50,
+      });
+
+      let latest: GroupDocRevision | null = null;
+      for (const ev of res.events) {
+        const decoded = await decodeGroupDocRevisionEvent(groupDoc.groupKeyBase64, ev);
+        if (!decoded) continue;
+        if (
+          !latest ||
+          decoded.revision > latest.revision ||
+          (decoded.revision === latest.revision && decoded.updatedAt > latest.updatedAt)
+        ) {
+          latest = decoded;
+        }
+      }
+      return latest;
+    },
+
+    saveGroupDocRevision: async (groupDoc, newContent, nextRevision) => {
+      const { vault, signer, relaySync } = get();
+      if (!vault || !signer || !relaySync) return null;
+
+      if (groupDoc.permission !== "edit" && groupDoc.ownerPubkey !== vault.pubkey) {
+        set({ error: "You have read-only access to this group document" });
+        return null;
+      }
+
+      set({ busyMessage: `Saving "${groupDoc.fileName}" (rev ${nextRevision})...`, error: null });
+      try {
+        const now = Date.now();
+        const payload = {
+          type: "group_doc_rev" as const,
+          groupId: groupDoc.groupId,
+          revision: nextRevision,
+          content: newContent,
+          updatedBy: vault.pubkey,
+          updatedAt: now,
+        };
+        const ev = await createGroupDocRevisionEvent(
+          signer,
+          groupDoc.groupKeyBase64,
+          payload,
+        );
+        await relaySync.enqueueAndPublish(vault.pubkey, ev);
+        showToast(`Saved "${groupDoc.fileName}" (rev ${nextRevision})`);
+        return { ...payload, eventId: ev.id };
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    fetchGroupChat: async (groupDoc) => {
+      const { vault, relaySync } = get();
+      if (!vault || !relaySync) return [];
+
+      const res = await relaySync.fetchEvents(vault.pubkey, {
+        kinds: [NOSTRPC_EVENT_KIND],
+        "#t": [`${GROUP_CHAT_TAG_PREFIX}${groupDoc.groupId}`],
+        limit: 100,
+      });
+
+      const messages: GroupChatMessage[] = [];
+      for (const ev of res.events) {
+        const decoded = await decodeGroupChatEvent(groupDoc.groupKeyBase64, ev);
+        if (decoded) messages.push(decoded);
+      }
+      return messages.sort((a, b) => a.createdAt - b.createdAt);
+    },
+
+    sendGroupChat: async (groupDoc, text) => {
+      const { vault, signer, relaySync } = get();
+      const trimmed = text.trim();
+      if (!vault || !signer || !relaySync || !trimmed) return null;
+
+      try {
+        const ev = await createGroupChatEvent(
+          signer,
+          groupDoc.groupId,
+          groupDoc.groupKeyBase64,
+          trimmed,
+        );
+        await relaySync.enqueueAndPublish(vault.pubkey, ev);
+        return {
+          id: ev.id,
+          groupId: groupDoc.groupId,
+          senderPubkey: vault.pubkey,
+          text: trimmed,
+          createdAt: Date.now(),
+        };
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
       }
     },
 
