@@ -2,6 +2,8 @@
 
 **A browser-based, local-first personal computing environment built on Nostr and Blossom.**
 
+**Live Demo:** [https://nostrpc.vercel.app](https://nostrpc.vercel.app)
+
 > *Your Nostr identity owns your filesystem. Relays synchronize its structure. Blossom servers store its contents. Your browser provides the desktop experience.*
 
 ![NostrPC Desktop](./docs/assets/nostrpc-desktop.png)
