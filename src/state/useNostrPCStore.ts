@@ -1,0 +1,1680 @@
+import { create } from "zustand";
+import { bytesToHex, hexToBytes } from "../core/crypto";
+import {
+  DEFAULT_BLOSSOM_SERVERS,
+  DEFAULT_RELAYS,
+  NostrPCFS,
+} from "../core/filesystem";
+import type { UnlockedVault } from "../core/identity/vault";
+import {
+  BLOSSOM_SERVER_LIST_KIND,
+  NOSTR_DELETION_KIND,
+  RELAY_LIST_KIND,
+  type BlossomServerRecord,
+  type ConflictRecord,
+  type DeletionOperation,
+  type FileRecord,
+  type FolderRecord,
+  type RelayDeletionStatus,
+  type RelayRecord,
+  type VersionRecord,
+  type Visibility,
+} from "../core/types";
+import { db } from "../storage/database/db";
+import { LocalKeySigner, Nip07Signer, type NostrSigner } from "../nostr/signer";
+import {
+  NostrToolsRelayTransport,
+  parseRelayListEvent,
+  RelaySyncEngine,
+} from "../nostr/relays";
+import {
+  BlossomClient,
+  BlossomReplicationManager,
+  parseBlossomServerListEvent,
+  type BlobDescriptor,
+} from "../blossom";
+import {
+  extractMediaItems,
+  extractNotesFromEvents,
+  extractRepostsFromEvents,
+  KIND_CONTACTS,
+  KIND_FILE_METADATA,
+  KIND_GENERIC_REPOST,
+  KIND_LONG_FORM,
+  KIND_PICTURE,
+  KIND_REPOST,
+  KIND_TEXT_NOTE,
+  KIND_VIDEO_HORIZONTAL,
+  KIND_VIDEO_VERTICAL,
+  parseLegacyKind3Relays,
+  type NostrMediaItem,
+  type NostrNoteItem,
+  type NostrRepostItem,
+} from "../nostr/social/feed";
+import {
+  fetchContactsAndProfiles,
+  resolvePubkeyInput,
+  type ContactProfile,
+} from "../nostr/social/contacts";
+import {
+  createDocChatEvent,
+  createShareGrantEvent,
+  decodeDocChatEvent,
+  decodeShareGrantEvent,
+  DOC_CHAT_TAG_PREFIX,
+  SHARE_TAG,
+  type DocChatMessage,
+  type SharedFileItem,
+  type ShareGrantPayload,
+} from "../core/sharing/sharing";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  decryptBlobEnvelope,
+  encryptBlobEnvelope,
+  sha256Hex,
+} from "../core/crypto";
+import { NOSTRPC_EVENT_KIND } from "../core/types";
+import { generateSecretKey } from "nostr-tools";
+
+export type ActiveView =
+  | "explorer"
+  | "shared"
+  | "notes"
+  | "replies"
+  | "reposts"
+  | "media"
+  | "trash"
+  | "shadow"
+  | "network"
+  | "conflicts";
+
+const DEMO_SK_STORAGE_KEY = "nostrpc_demo_sk_hex";
+
+interface NostrPCStore {
+  // Engine instances (kept outside React render tree)
+  fs: NostrPCFS | null;
+  signer: NostrSigner | null;
+  transport: NostrToolsRelayTransport | null;
+  relaySync: RelaySyncEngine | null;
+  blossomClient: BlossomClient | null;
+  blossomManager: BlossomReplicationManager | null;
+
+  // Session state
+  vault: UnlockedVault | null;
+  authMode: "nip07" | "demo" | null;
+  activeView: ActiveView;
+  currentFolderId: string | null;
+
+  // Materialized data
+  allFolders: FolderRecord[];
+  folders: FolderRecord[];
+  files: FileRecord[];
+  trashFolders: FolderRecord[];
+  trashFiles: FileRecord[];
+  selectedFileId: string | null;
+  selectedFileVersions: VersionRecord[];
+  relays: RelayRecord[];
+  blossomServers: BlossomServerRecord[];
+  deletions: DeletionOperation[];
+  conflicts: ConflictRecord[];
+
+  // Existing Nostr Notes, Replies, Reposts & Media
+  nostrNotes: NostrNoteItem[];
+  nostrReposts: NostrRepostItem[];
+  nostrMedia: NostrMediaItem[];
+  loadingFeed: boolean;
+  lastFeedReport: Array<{ url: string; count: number; error?: string }>;
+
+  // v0.4 Contacts & Shared Collaboration
+  contacts: ContactProfile[];
+  loadingContacts: boolean;
+  sharedFiles: SharedFileItem[];
+  loadingShared: boolean;
+
+  // UI feedback
+  busyMessage: string | null;
+  error: string | null;
+  toast: string | null;
+
+  // Auth actions
+  loginWithNip07: () => Promise<void>;
+  loginWithLocalDemo: () => Promise<void>;
+  logout: () => void;
+
+  // Navigation & refresh
+  setActiveView: (view: ActiveView) => void;
+  openFolder: (folderId: string) => Promise<void>;
+  selectFile: (fileId: string | null) => Promise<void>;
+  refreshAll: () => Promise<void>;
+  syncNow: () => Promise<void>;
+
+  // Nostr Notes & Media actions
+  loadNostrNotesAndMedia: () => Promise<void>;
+  loadOlderNotes: () => Promise<number>;
+  publishNostrNote: (content: string) => Promise<void>;
+  editNostrNote: (
+    note: NostrNoteItem,
+    newContent: string,
+    retireOldViaShadow: boolean,
+  ) => Promise<void>;
+  deleteNostrNote: (note: NostrNoteItem) => Promise<void>;
+  deleteNostrRepost: (repost: NostrRepostItem) => Promise<void>;
+  saveNoteToDocuments: (note: NostrNoteItem, visibility: Visibility) => Promise<void>;
+
+  // v0.4 Contacts, Sharing & Document Chat
+  loadContacts: () => Promise<void>;
+  loadSharedFiles: () => Promise<void>;
+  shareFileWithUser: (
+    file: FileRecord,
+    recipientInput: string,
+    permission: "read" | "edit",
+  ) => Promise<SharedFileItem | null>;
+  downloadSharedFileBytes: (item: SharedFileItem) => Promise<Uint8Array<ArrayBuffer>>;
+  saveSharedDocumentUpdate: (
+    item: SharedFileItem,
+    newText: string,
+  ) => Promise<SharedFileItem | null>;
+  fetchDocChat: (fileId: string, peerPubkey: string) => Promise<DocChatMessage[]>;
+  sendDocChat: (fileId: string, peerPubkey: string, text: string) => Promise<DocChatMessage | null>;
+  publishDriveFileToNostr: (
+    file: FileRecord,
+    options?: { caption?: string; overrideText?: string },
+  ) => Promise<void>;
+
+  // Filesystem mutations
+  createFolder: (name: string, visibility: Visibility) => Promise<void>;
+  renameFolder: (folderId: string, newName: string) => Promise<void>;
+  uploadFile: (file: File, visibility: Visibility, tags: string[]) => Promise<void>;
+  uploadNewVersion: (fileId: string, file: File) => Promise<void>;
+  downloadFile: (file: FileRecord, versionId?: string) => Promise<void>;
+  renameFile: (fileId: string, newName: string) => Promise<void>;
+  moveFile: (fileId: string, newParentId: string) => Promise<void>;
+  restoreVersion: (fileId: string, versionId: string) => Promise<void>;
+
+  // Trash & Shadow Files
+  trashFile: (fileId: string) => Promise<void>;
+  restoreFromTrash: (fileId: string) => Promise<void>;
+  permanentlyDeleteFile: (fileId: string, mode: "all" | "metadata_only") => Promise<void>;
+  monitorDeletion: (opId: string) => Promise<void>;
+  retryDeletion: (opId: string) => Promise<void>;
+  archiveDeletion: (opId: string) => Promise<void>;
+
+  // Network & Conflicts
+  addRelay: (url: string) => Promise<void>;
+  addBlossomServer: (url: string) => Promise<void>;
+  resolveConflict: (conflictId: string) => Promise<void>;
+  clearMessages: () => void;
+}
+
+export const useNostrPCStore = create<NostrPCStore>((set, get) => {
+  const showToast = (msg: string) => {
+    set({ toast: msg });
+    setTimeout(() => {
+      if (get().toast === msg) {
+        set({ toast: null });
+      }
+    }, 3500);
+  };
+
+  const bootEngine = async (mode: "nip07" | "demo") => {
+    set({ busyMessage: "Unlocking NostrPC vault...", error: null });
+    try {
+      let signer;
+      if (mode === "nip07") {
+        signer = new Nip07Signer();
+      } else {
+        let skHex = sessionStorage.getItem(DEMO_SK_STORAGE_KEY);
+        let skBytes: Uint8Array;
+        if (skHex) {
+          skBytes = hexToBytes(skHex);
+        } else {
+          skBytes = generateSecretKey();
+          sessionStorage.setItem(DEMO_SK_STORAGE_KEY, bytesToHex(skBytes));
+        }
+        signer = new LocalKeySigner(skBytes);
+      }
+
+      const transport = new NostrToolsRelayTransport();
+      const relaySync = new RelaySyncEngine(db, transport);
+      const blossomClient = new BlossomClient();
+      const blossomManager = new BlossomReplicationManager(db, blossomClient);
+      const fs = new NostrPCFS(db, signer, relaySync, blossomManager);
+
+      const vault = await fs.unlockVault({
+        defaultRelays: DEFAULT_RELAYS,
+        defaultBlossomServers: DEFAULT_BLOSSOM_SERVERS,
+      });
+
+      set({
+        fs,
+        signer,
+        transport,
+        relaySync,
+        blossomClient,
+        blossomManager,
+        vault,
+        authMode: mode,
+        currentFolderId: vault.rootFolderId,
+        activeView: "explorer",
+        selectedFileId: null,
+        selectedFileVersions: [],
+      });
+
+      await get().refreshAll();
+      showToast("Vault unlocked");
+
+      // Load existing Nostr notes, NIP-65 relays, BUD-03 servers, contacts, shared files & media in background
+      void get().loadNostrNotesAndMedia();
+      void get().loadContacts();
+      void get().loadSharedFiles();
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      set({ busyMessage: null });
+    }
+  };
+
+  return {
+    fs: null,
+    signer: null,
+    transport: null,
+    relaySync: null,
+    blossomClient: null,
+    blossomManager: null,
+
+    vault: null,
+    authMode: null,
+    activeView: "explorer",
+    currentFolderId: null,
+
+    allFolders: [],
+    folders: [],
+    files: [],
+    trashFolders: [],
+    trashFiles: [],
+    selectedFileId: null,
+    selectedFileVersions: [],
+    relays: [],
+    blossomServers: [],
+    deletions: [],
+    conflicts: [],
+    nostrNotes: [],
+    nostrReposts: [],
+    nostrMedia: [],
+    loadingFeed: false,
+    lastFeedReport: [],
+    contacts: [],
+    loadingContacts: false,
+    sharedFiles: [],
+    loadingShared: false,
+
+    busyMessage: null,
+    error: null,
+    toast: null,
+
+    loginWithNip07: () => bootEngine("nip07"),
+    loginWithLocalDemo: () => bootEngine("demo"),
+
+    logout: () => {
+      get().fs?.lockVault();
+      get().transport?.close();
+      set({
+        fs: null,
+        signer: null,
+        transport: null,
+        relaySync: null,
+        blossomClient: null,
+        blossomManager: null,
+        vault: null,
+        authMode: null,
+        currentFolderId: null,
+        allFolders: [],
+        folders: [],
+        files: [],
+        trashFolders: [],
+        trashFiles: [],
+        selectedFileId: null,
+        selectedFileVersions: [],
+        relays: [],
+        blossomServers: [],
+        deletions: [],
+        conflicts: [],
+        nostrNotes: [],
+        nostrReposts: [],
+        nostrMedia: [],
+        loadingFeed: false,
+        lastFeedReport: [],
+        contacts: [],
+        loadingContacts: false,
+        sharedFiles: [],
+        loadingShared: false,
+        error: null,
+        toast: null,
+      });
+    },
+
+    setActiveView: (view) => set({ activeView: view }),
+
+    openFolder: async (folderId) => {
+      set({ currentFolderId: folderId, activeView: "explorer", selectedFileId: null, selectedFileVersions: [] });
+      await get().refreshAll();
+    },
+
+    selectFile: async (fileId) => {
+      const { fs } = get();
+      if (!fileId || !fs) {
+        set({ selectedFileId: null, selectedFileVersions: [] });
+        return;
+      }
+      const versions = await fs.getVersions(fileId);
+      set({ selectedFileId: fileId, selectedFileVersions: versions });
+    },
+
+    refreshAll: async () => {
+      const { fs, currentFolderId, vault, selectedFileId } = get();
+      if (!fs || !vault) return;
+
+      const folderToLoad = currentFolderId ?? vault.rootFolderId;
+      const [allFolders, listing, trash, relays, blossomServers, deletions, conflicts] =
+        await Promise.all([
+          fs.getAllFolders(),
+          fs.listFolder(folderToLoad),
+          fs.listTrash(),
+          fs.getRelayStatuses(),
+          fs.getBlossomStatuses(),
+          fs.getDeletionOperations(),
+          fs.getConflicts(),
+        ]);
+
+      let selectedFileVersions: VersionRecord[] = [];
+      let nextSelectedFileId = selectedFileId;
+      if (selectedFileId) {
+        const stillExists = listing.files.some((f) => f.id === selectedFileId);
+        if (stillExists) {
+          selectedFileVersions = await fs.getVersions(selectedFileId);
+        } else {
+          nextSelectedFileId = null;
+        }
+      }
+
+      set({
+        currentFolderId: folderToLoad,
+        allFolders,
+        folders: listing.folders,
+        files: listing.files,
+        trashFolders: trash.folders,
+        trashFiles: trash.files,
+        relays,
+        blossomServers,
+        deletions,
+        conflicts,
+        selectedFileId: nextSelectedFileId,
+        selectedFileVersions,
+      });
+    },
+
+    syncNow: async () => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Synchronizing with relays & Blossom...", error: null });
+      try {
+        const res = await fs.syncAll();
+        await get().refreshAll();
+        showToast(
+          `Synced ${res.syncedEvents} record(s)` +
+            (res.newConflicts > 0 ? ` · ${res.newConflicts} conflict(s) detected` : ""),
+        );
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    createFolder: async (name, visibility) => {
+      const { fs, currentFolderId } = get();
+      if (!fs || !currentFolderId) return;
+      set({ busyMessage: `Creating folder "${name}"...`, error: null });
+      try {
+        await fs.createFolder(currentFolderId, name, visibility);
+        await get().refreshAll();
+        showToast(`Created folder "${name}"`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    renameFolder: async (folderId, newName) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Renaming folder...", error: null });
+      try {
+        await fs.renameFolder(folderId, newName);
+        await get().refreshAll();
+        showToast(`Renamed folder to "${newName}"`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    uploadFile: async (file, visibility, tags) => {
+      const { fs, currentFolderId } = get();
+      if (!fs || !currentFolderId) return;
+      set({
+        busyMessage:
+          visibility === "public"
+            ? `Uploading "${file.name}" to Blossom...`
+            : `Encrypting & uploading "${file.name}"...`,
+        error: null,
+      });
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const handle = await fs.createFile(
+          currentFolderId,
+          {
+            name: file.name,
+            bytes,
+            mimeType: file.type || "application/octet-stream",
+          },
+          { visibility, tags },
+        );
+        await get().refreshAll();
+        if (handle.result) {
+          await get().selectFile(handle.result.id);
+        }
+        showToast(`Uploaded "${file.name}" (${visibility})`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    uploadNewVersion: async (fileId, file) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: `Uploading new version of "${file.name}"...`, error: null });
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const handle = await fs.updateFile(fileId, {
+          bytes,
+          mimeType: file.type || undefined,
+        });
+        await get().refreshAll();
+        await get().selectFile(fileId);
+        showToast(`Saved version v${handle.result?.revision ?? ""}`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    downloadFile: async (file, versionId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: `Downloading & verifying "${file.name}"...`, error: null });
+      try {
+        const bytes = await fs.downloadFile(file.id, versionId);
+        const blob = new Blob([bytes], { type: file.mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast(`Downloaded "${file.name}" (SHA-256 verified)`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    renameFile: async (fileId, newName) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Renaming file...", error: null });
+      try {
+        await fs.renameFile(fileId, newName);
+        await get().refreshAll();
+        showToast(`Renamed to "${newName}"`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    moveFile: async (fileId, newParentId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Moving file...", error: null });
+      try {
+        await fs.moveFile(fileId, newParentId);
+        await get().refreshAll();
+        showToast("File moved");
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    restoreVersion: async (fileId, versionId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Restoring historical version...", error: null });
+      try {
+        await fs.restoreVersion(fileId, versionId);
+        await get().refreshAll();
+        await get().selectFile(fileId);
+        showToast("Restored selected version");
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    trashFile: async (fileId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Moving to Trash...", error: null });
+      try {
+        await fs.trashFile(fileId);
+        await get().refreshAll();
+        showToast("Moved to Trash");
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    restoreFromTrash: async (fileId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Restoring file...", error: null });
+      try {
+        await fs.restoreFromTrash(fileId);
+        await get().refreshAll();
+        showToast("Restored from Trash");
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    permanentlyDeleteFile: async (fileId, mode) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Issuing NIP-09 & Blossom deletion requests...", error: null });
+      try {
+        await fs.permanentlyDeleteFile(fileId, mode);
+        await get().refreshAll();
+        set({ activeView: "shadow" });
+        showToast("Deletion queued in Shadow Files");
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    monitorDeletion: async (opId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Verifying deletion across relays & Blossom...", error: null });
+      try {
+        const op = await fs.monitorDeletion(opId);
+        await get().refreshAll();
+        showToast(`Shadow File status: ${op.state}`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    retryDeletion: async (opId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Retrying deletion requests...", error: null });
+      try {
+        await fs.retryDeletion(opId);
+        await get().refreshAll();
+        showToast("Retried deletion requests");
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    archiveDeletion: async (opId) => {
+      const { fs } = get();
+      if (!fs) return;
+      await fs.archiveDeletion(opId);
+      await get().refreshAll();
+      showToast("Deletion record archived");
+    },
+
+    addRelay: async (url) => {
+      const { relaySync, vault } = get();
+      if (!relaySync || !vault) return;
+      try {
+        await relaySync.configureRelays(vault.pubkey, [url]);
+        await get().refreshAll();
+        showToast(`Added relay ${url}`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+
+    addBlossomServer: async (url) => {
+      const { blossomManager, vault } = get();
+      if (!blossomManager || !vault) return;
+      try {
+        await blossomManager.configureServers(vault.pubkey, [url]);
+        await get().refreshAll();
+        showToast(`Added Blossom server ${url}`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+
+    resolveConflict: async (conflictId) => {
+      const { fs } = get();
+      if (!fs) return;
+      await fs.resolveConflict(conflictId);
+      await get().refreshAll();
+      showToast("Conflict marked resolved");
+    },
+
+    loadNostrNotesAndMedia: async () => {
+      const { vault, signer, transport, relaySync, blossomClient, blossomManager } = get();
+      if (!vault || !signer || !transport || !relaySync || !blossomClient || !blossomManager) return;
+
+      set({ loadingFeed: true });
+      try {
+        const discoveredRelayUrls = new Set<string>();
+
+        // 0. Check NIP-07 extension's configured relays (window.nostr.getRelays)
+        if (signer.getRelays) {
+          const extRelays = await signer.getRelays();
+          for (const url of Object.keys(extRelays)) {
+            if (url.startsWith("wss://") || url.startsWith("ws://")) {
+              discoveredRelayUrls.add(url);
+            }
+          }
+        }
+
+        // 1. Discover user's NIP-65 relays (Kind 10002), legacy Kind 3 relays,
+        //    and BUD-03 Blossom servers (Kind 10063) across indexers + current relays.
+        const indexerRelays = [
+          "wss://purplepag.es",
+          "wss://indexer.coracle.social",
+          "wss://relay.nostr.band",
+          "wss://relay.damus.io",
+          "wss://nos.lol",
+          "wss://relay.primal.net",
+          "wss://relay.snort.social",
+        ];
+        const configFilter = {
+          authors: [vault.pubkey],
+          kinds: [RELAY_LIST_KIND, BLOSSOM_SERVER_LIST_KIND, KIND_CONTACTS],
+          limit: 10,
+        };
+        const configEvents = [];
+        const localConfigRes = await relaySync.fetchEvents(vault.pubkey, configFilter);
+        configEvents.push(...localConfigRes.events);
+
+        await Promise.all(
+          indexerRelays.map(async (url) => {
+            try {
+              const evs = await transport.queryRelay(url, configFilter, 5000);
+              configEvents.push(...evs);
+            } catch {
+              // Indexer unreachable
+            }
+          }),
+        );
+
+        const latestNip65 = configEvents
+          .filter((e) => e.kind === RELAY_LIST_KIND)
+          .sort((a, b) => b.created_at - a.created_at)[0];
+
+        if (latestNip65) {
+          for (const r of parseRelayListEvent(latestNip65)) {
+            discoveredRelayUrls.add(r.url);
+          }
+        }
+
+        const latestKind3 = configEvents
+          .filter((e) => e.kind === KIND_CONTACTS)
+          .sort((a, b) => b.created_at - a.created_at)[0];
+
+        if (latestKind3) {
+          for (const url of parseLegacyKind3Relays(latestKind3)) {
+            discoveredRelayUrls.add(url);
+          }
+        }
+
+        if (discoveredRelayUrls.size > 0) {
+          await relaySync.configureRelays(vault.pubkey, Array.from(discoveredRelayUrls));
+        }
+
+        const latestBud03 = configEvents
+          .filter((e) => e.kind === BLOSSOM_SERVER_LIST_KIND)
+          .sort((a, b) => b.created_at - a.created_at)[0];
+
+        if (latestBud03) {
+          const discoveredBlossom = parseBlossomServerListEvent(latestBud03);
+          if (discoveredBlossom.length > 0) {
+            await blossomManager.configureServers(vault.pubkey, discoveredBlossom);
+          }
+        }
+
+        // 2. Query all configured relays + high-retention public archive relays.
+        //    Split Kind 1 from newer media kinds so strict relays never reject Kind 1.
+        const ARCHIVE_RELAYS = [
+          "wss://relay.damus.io",
+          "wss://nos.lol",
+          "wss://relay.primal.net",
+          "wss://relay.snort.social",
+          "wss://nostr.bitcoiner.social",
+          "wss://nostr.mom",
+          "wss://relay.nostr.bg",
+        ];
+        const configuredRead = (await relaySync.getReadRelays(vault.pubkey)).map(
+          (r) => r.url,
+        );
+        const queryRelays = Array.from(new Set([...configuredRead, ...ARCHIVE_RELAYS]));
+
+        const byId = new Map<string, import("nostr-tools").VerifiedEvent>();
+        const presence = new Map<string, string[]>();
+        const report: Array<{ url: string; count: number; error?: string }> = [];
+
+        await Promise.all(
+          queryRelays.map(async (url) => {
+            try {
+              const [notesEvs, repostEvs, mediaEvs] = await Promise.all([
+                transport.queryRelay(
+                  url,
+                  { authors: [vault.pubkey], kinds: [KIND_TEXT_NOTE], limit: 200 },
+                  8000,
+                ),
+                transport
+                  .queryRelay(
+                    url,
+                    {
+                      authors: [vault.pubkey],
+                      kinds: [KIND_REPOST, KIND_GENERIC_REPOST],
+                      limit: 100,
+                    },
+                    6000,
+                  )
+                  .catch(() => []),
+                transport
+                  .queryRelay(
+                    url,
+                    {
+                      authors: [vault.pubkey],
+                      kinds: [
+                        KIND_LONG_FORM,
+                        KIND_FILE_METADATA,
+                        KIND_PICTURE,
+                        KIND_VIDEO_HORIZONTAL,
+                        KIND_VIDEO_VERTICAL,
+                      ],
+                      limit: 100,
+                    },
+                    6000,
+                  )
+                  .catch(() => []),
+              ]);
+
+              const combined = [...notesEvs, ...repostEvs, ...mediaEvs];
+              report.push({ url, count: combined.length });
+              for (const ev of combined) {
+                if (!byId.has(ev.id)) byId.set(ev.id, ev);
+                const list = presence.get(ev.id) ?? [];
+                if (!list.includes(url)) {
+                  list.push(url);
+                  presence.set(ev.id, list);
+                }
+              }
+            } catch (err) {
+              report.push({
+                url,
+                count: 0,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }),
+        );
+
+        const allEvents = Array.from(byId.values());
+
+        // 3. Also query BUD-02 Blossom /list/<pubkey> across enabled servers
+        const servers = await blossomManager.getEnabledServers(vault.pubkey);
+        const blossomDescriptors: BlobDescriptor[] = [];
+        await Promise.all(
+          servers.map(async (s) => {
+            try {
+              const list = await blossomClient.listBlobs(s.url, vault.pubkey);
+              blossomDescriptors.push(...list);
+            } catch {
+              // Not all Blossom servers enable public /list/<pubkey>
+            }
+          }),
+        );
+
+        const nostrNotes = extractNotesFromEvents(allEvents, presence);
+        const nostrReposts = extractRepostsFromEvents(allEvents, presence);
+        const nostrMedia = extractMediaItems(allEvents, blossomDescriptors);
+
+        set({
+          nostrNotes,
+          nostrReposts,
+          nostrMedia,
+          lastFeedReport: report.sort((a, b) => b.count - a.count),
+        });
+        await get().refreshAll();
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ loadingFeed: false });
+      }
+    },
+
+    loadOlderNotes: async () => {
+      const { vault, transport, relaySync, nostrNotes, nostrMedia } = get();
+      if (!vault || !transport || !relaySync) return 0;
+
+      const oldestMs = nostrNotes.reduce(
+        (min, n) => Math.min(min, n.createdAt),
+        Date.now(),
+      );
+      const untilSec = Math.floor(oldestMs / 1000) - 1;
+
+      set({ loadingFeed: true });
+      try {
+        const ARCHIVE_RELAYS = [
+          "wss://relay.damus.io",
+          "wss://nos.lol",
+          "wss://relay.primal.net",
+          "wss://relay.snort.social",
+          "wss://nostr.bitcoiner.social",
+          "wss://nostr.mom",
+          "wss://relay.nostr.bg",
+        ];
+        const configuredRead = (await relaySync.getReadRelays(vault.pubkey)).map(
+          (r) => r.url,
+        );
+        const queryRelays = Array.from(new Set([...configuredRead, ...ARCHIVE_RELAYS]));
+
+        const byId = new Map<string, import("nostr-tools").VerifiedEvent>();
+        const presence = new Map<string, string[]>();
+        const report: Array<{ url: string; count: number; error?: string }> = [];
+
+        await Promise.all(
+          queryRelays.map(async (url) => {
+            try {
+              const evs = await transport.queryRelay(
+                url,
+                {
+                  authors: [vault.pubkey],
+                  kinds: [KIND_TEXT_NOTE],
+                  until: untilSec,
+                  limit: 200,
+                },
+                8000,
+              );
+              report.push({ url, count: evs.length });
+              for (const ev of evs) {
+                if (!byId.has(ev.id)) byId.set(ev.id, ev);
+                const list = presence.get(ev.id) ?? [];
+                if (!list.includes(url)) {
+                  list.push(url);
+                  presence.set(ev.id, list);
+                }
+              }
+            } catch (err) {
+              report.push({
+                url,
+                count: 0,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }),
+        );
+
+        const olderEvents = Array.from(byId.values());
+        const olderNotes = extractNotesFromEvents(olderEvents, presence);
+        const olderMedia = extractMediaItems(olderEvents);
+
+        const existingNoteIds = new Set(nostrNotes.map((n) => n.id));
+        const newNotes = olderNotes.filter((n) => !existingNoteIds.has(n.id));
+
+        const existingMediaUrls = new Set(nostrMedia.map((m) => m.url));
+        const newMedia = olderMedia.filter((m) => !existingMediaUrls.has(m.url));
+
+        set({
+          nostrNotes: [...nostrNotes, ...newNotes].sort((a, b) => b.createdAt - a.createdAt),
+          nostrMedia: [...nostrMedia, ...newMedia].sort((a, b) => b.createdAt - a.createdAt),
+          lastFeedReport: report.sort((a, b) => b.count - a.count),
+        });
+
+        showToast(
+          newNotes.length > 0
+            ? `Loaded ${newNotes.length} older note(s) from ${queryRelays.length} relay(s)`
+            : `No older notes before ${new Date(untilSec * 1000).toLocaleDateString()} across ${queryRelays.length} relay(s)`,
+        );
+        return newNotes.length;
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return 0;
+      } finally {
+        set({ loadingFeed: false });
+      }
+    },
+
+    publishNostrNote: async (content) => {
+      const { vault, signer, relaySync, nostrNotes } = get();
+      const trimmed = content.trim();
+      if (!vault || !signer || !relaySync || !trimmed) return;
+
+      set({ busyMessage: "Publishing Kind 1 note to relays...", error: null });
+      try {
+        const event = await signer.signEvent({
+          kind: KIND_TEXT_NOTE,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [],
+          content: trimmed,
+        });
+        const handle = await relaySync.enqueueAndPublish(vault.pubkey, event);
+        const ackedRelays = Object.entries(handle.result?.relayLedger ?? {})
+          .filter(([, e]) => e.state === "ACKED")
+          .map(([url]) => url);
+
+        const [createdNote] = extractNotesFromEvents(
+          [event],
+          new Map([[event.id, ackedRelays]]),
+        );
+        if (createdNote) {
+          set({
+            nostrNotes: [
+              createdNote,
+              ...nostrNotes.filter((n) => n.id !== createdNote.id),
+            ],
+          });
+        }
+        showToast(`Note published to ${ackedRelays.length} relay(s)`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    editNostrNote: async (note, newContent, retireOldViaShadow) => {
+      const { vault, signer, relaySync } = get();
+      const trimmed = newContent.trim();
+      if (!vault || !signer || !relaySync || !trimmed) return;
+
+      set({ busyMessage: `Saving updated "${note.filename}"...`, error: null });
+      try {
+        // 1. Publish replacement note FIRST so a failed publish never destroys the old copy
+        const newEvent = await signer.signEvent({
+          kind: KIND_TEXT_NOTE,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [],
+          content: trimmed,
+        });
+        const handle = await relaySync.enqueueAndPublish(vault.pubkey, newEvent);
+        const ackedRelays = Object.entries(handle.result?.relayLedger ?? {})
+          .filter(([, e]) => e.state === "ACKED")
+          .map(([url]) => url);
+
+        const [replacementNote] = extractNotesFromEvents(
+          [newEvent],
+          new Map([[newEvent.id, ackedRelays]]),
+        );
+
+        // Immediately add the newly published replacement note to local state
+        if (replacementNote) {
+          set((state) => ({
+            nostrNotes: [
+              replacementNote,
+              ...state.nostrNotes.filter((n) => n.id !== replacementNote.id),
+            ],
+          }));
+        }
+
+        // 2. Optionally send NIP-09 deletion request for old note & track it in Shadow Files
+        if (retireOldViaShadow) {
+          await get().deleteNostrNote(note);
+        }
+        showToast(
+          retireOldViaShadow
+            ? "Updated note published · old version moved to Shadow Files"
+            : "Updated note published",
+        );
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    deleteNostrNote: async (note) => {
+      const { vault, signer, relaySync, nostrNotes } = get();
+      if (!vault || !signer || !relaySync) return;
+
+      set({ busyMessage: `Sending NIP-09 deletion for "${note.filename}"...`, error: null });
+      try {
+        const delEvent = await signer.signEvent({
+          kind: NOSTR_DELETION_KIND,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [
+            ["e", note.id],
+            ["k", String(note.kind)],
+          ],
+          content: `NostrPC deletion request for ${note.filename}`,
+        });
+
+        const syncHandle = await relaySync.enqueueAndPublish(vault.pubkey, delEvent);
+        const relayStatus: Record<string, RelayDeletionStatus> = {};
+        for (const [url, entry] of Object.entries(syncHandle.result?.relayLedger ?? {})) {
+          relayStatus[url] =
+            entry.state === "ACKED"
+              ? "ACKED"
+              : entry.state === "REJECTED"
+                ? "REJECTED"
+                : "PENDING";
+        }
+
+        const now = Date.now();
+        const op: DeletionOperation = {
+          opId: crypto.randomUUID(),
+          pubkey: vault.pubkey,
+          fileId: note.id,
+          fileName: note.filename,
+          mode: "metadata_only",
+          state: "SHADOW",
+          targetEventIds: [note.id],
+          targetCoordinates: [],
+          targetBlobHashes: [],
+          deletionEventId: delEvent.id,
+          relayStatus,
+          blossomStatus: {},
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        await db.deletion_queue.put(op);
+        set({ nostrNotes: nostrNotes.filter((n) => n.id !== note.id) });
+        await get().refreshAll();
+        showToast(`"${note.filename}" marked for deletion (Shadow File)`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    deleteNostrRepost: async (repost) => {
+      const { vault, signer, relaySync, nostrReposts } = get();
+      if (!vault || !signer || !relaySync) return;
+
+      set({ busyMessage: `Sending NIP-09 deletion for "${repost.filename}"...`, error: null });
+      try {
+        const delEvent = await signer.signEvent({
+          kind: NOSTR_DELETION_KIND,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [
+            ["e", repost.id],
+            ["k", String(repost.kind)],
+          ],
+          content: `NostrPC deletion request for ${repost.filename}`,
+        });
+
+        const syncHandle = await relaySync.enqueueAndPublish(vault.pubkey, delEvent);
+        const relayStatus: Record<string, RelayDeletionStatus> = {};
+        for (const [url, entry] of Object.entries(syncHandle.result?.relayLedger ?? {})) {
+          relayStatus[url] =
+            entry.state === "ACKED"
+              ? "ACKED"
+              : entry.state === "REJECTED"
+                ? "REJECTED"
+                : "PENDING";
+        }
+
+        const now = Date.now();
+        await db.deletion_queue.put({
+          opId: crypto.randomUUID(),
+          pubkey: vault.pubkey,
+          fileId: repost.id,
+          fileName: repost.filename,
+          mode: "metadata_only",
+          state: "SHADOW",
+          targetEventIds: [repost.id],
+          targetCoordinates: [],
+          targetBlobHashes: [],
+          deletionEventId: delEvent.id,
+          relayStatus,
+          blossomStatus: {},
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        set({ nostrReposts: nostrReposts.filter((r) => r.id !== repost.id) });
+        await get().refreshAll();
+        showToast(`"${repost.filename}" marked for deletion (Shadow File)`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    saveNoteToDocuments: async (note, visibility) => {
+      const { fs, allFolders, vault } = get();
+      if (!fs || !vault) return;
+
+      const docsFolder =
+        allFolders.find((f) => f.name === "Documents" && f.parentId === vault.rootFolderId) ??
+        allFolders.find((f) => f.id === vault.rootFolderId);
+
+      if (!docsFolder) return;
+
+      const dateSlug = new Date(note.createdAt).toISOString().slice(0, 10);
+      const baseTitle = (note.title || `note-${note.id.slice(0, 8)}`)
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]+/g, "-")
+        .slice(0, 40);
+      const filename = `${dateSlug}-${baseTitle}.md`;
+
+      const markdown = [
+        note.title ? `# ${note.title}\n` : "",
+        `> Archived from Nostr (Kind ${note.kind}) · Event \`${note.id}\` · ${new Date(
+          note.createdAt,
+        ).toLocaleString()}\n`,
+        note.content,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      set({ busyMessage: `Saving "${filename}" to Documents/...`, error: null });
+      try {
+        await fs.createFile(
+          docsFolder.id,
+          {
+            name: filename,
+            bytes: new TextEncoder().encode(markdown),
+            mimeType: "text/markdown",
+          },
+          { visibility, tags: ["nostr-note"] },
+        );
+        await get().refreshAll();
+        showToast(`Saved "${filename}" to Documents (${visibility})`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    loadContacts: async () => {
+      const { vault, transport, relaySync } = get();
+      if (!vault || !transport || !relaySync) return;
+      set({ loadingContacts: true });
+      try {
+        const relays = (await relaySync.getReadRelays(vault.pubkey)).map((r) => r.url);
+        const contacts = await fetchContactsAndProfiles(vault.pubkey, transport, relays);
+        set({ contacts });
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ loadingContacts: false });
+      }
+    },
+
+    loadSharedFiles: async () => {
+      const { vault, signer, relaySync } = get();
+      if (!vault || !signer || !relaySync) return;
+      set({ loadingShared: true });
+      try {
+        const [incomingRes, outgoingRes] = await Promise.all([
+          relaySync.fetchEvents(vault.pubkey, {
+            kinds: [NOSTRPC_EVENT_KIND],
+            "#p": [vault.pubkey],
+            "#t": [SHARE_TAG],
+            limit: 100,
+          }),
+          relaySync.fetchEvents(vault.pubkey, {
+            authors: [vault.pubkey],
+            kinds: [NOSTRPC_EVENT_KIND],
+            "#t": [SHARE_TAG],
+            limit: 100,
+          }),
+        ]);
+
+        const seenEventIds = new Set<string>();
+        const combined = [...incomingRes.events, ...outgoingRes.events].filter((ev) => {
+          if (seenEventIds.has(ev.id)) return false;
+          seenEventIds.add(ev.id);
+          return true;
+        });
+
+        const latestByKey = new Map<string, SharedFileItem>();
+        for (const ev of combined) {
+          const decoded = await decodeShareGrantEvent(signer, vault.pubkey, ev);
+          if (!decoded) continue;
+          const key = `${decoded.fileId}:${decoded.recipientPubkey}`;
+          const prev = latestByKey.get(key);
+          if (
+            !prev ||
+            decoded.revision > prev.revision ||
+            (decoded.revision === prev.revision && decoded.updatedAt > prev.updatedAt)
+          ) {
+            latestByKey.set(key, decoded);
+          }
+        }
+
+        const sharedFiles = Array.from(latestByKey.values()).sort(
+          (a, b) => b.updatedAt - a.updatedAt,
+        );
+        set({ sharedFiles });
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ loadingShared: false });
+      }
+    },
+
+    shareFileWithUser: async (file, recipientInput, permission) => {
+      const { vault, signer, fs, relaySync, blossomManager } = get();
+      if (!vault || !signer || !fs || !relaySync || !blossomManager) return null;
+
+      set({ busyMessage: `Encrypting share key for "${file.name}"...`, error: null });
+      try {
+        const recipientPubkey = resolvePubkeyInput(recipientInput);
+        if (recipientPubkey === vault.pubkey) {
+          throw new Error("You cannot share a file with yourself");
+        }
+
+        const versions = await fs.getVersions(file.id);
+        const currentVer = versions.find((v) => v.id === file.currentVersionId) ?? versions[0];
+        if (!currentVer) {
+          throw new Error("Could not find an active version for this file");
+        }
+
+        const enabledServers = (await blossomManager.getEnabledServers(vault.pubkey)).map(
+          (s) => s.url,
+        );
+        const blossomServers = Array.from(
+          new Set([...currentVer.blossomServers, ...enabledServers]),
+        );
+
+        let inlineBlobBase64: string | undefined;
+        if (currentVer.blobSize <= 40 * 1024) {
+          const cachedBlob = await db.blobs.get(currentVer.blobSha256);
+          if (cachedBlob?.cachedData) {
+            inlineBlobBase64 = bytesToBase64(new Uint8Array(cachedBlob.cachedData));
+          }
+        }
+
+        const payload: ShareGrantPayload = {
+          type: "share_grant",
+          fileId: file.id,
+          fileName: file.name,
+          mimeType: file.mimeType,
+          ownerPubkey: vault.pubkey,
+          recipientPubkey,
+          permission,
+          versionId: currentVer.id,
+          revision: currentVer.revision,
+          blobSha256: currentVer.blobSha256,
+          plaintextSha256: currentVer.plaintextSha256,
+          plaintextSize: currentVer.plaintextSize,
+          encryption: currentVer.encryption,
+          blossomServers,
+          inlineBlobBase64,
+          updatedBy: vault.pubkey,
+          updatedAt: Date.now(),
+        };
+
+        const event = await createShareGrantEvent(signer, payload, recipientPubkey);
+        await relaySync.enqueueAndPublish(vault.pubkey, event);
+
+        const sharedItem: SharedFileItem = {
+          ...payload,
+          eventId: event.id,
+          peerPubkey: recipientPubkey,
+          direction: "outgoing",
+        };
+
+        set((state) => ({
+          sharedFiles: [
+            sharedItem,
+            ...state.sharedFiles.filter(
+              (s) => !(s.fileId === sharedItem.fileId && s.recipientPubkey === sharedItem.recipientPubkey),
+            ),
+          ],
+        }));
+
+        showToast(`Shared "${file.name}" (${permission})`);
+        return sharedItem;
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    downloadSharedFileBytes: async (item) => {
+      const { vault, blossomManager } = get();
+      if (!vault || !blossomManager) {
+        throw new Error("Vault is locked");
+      }
+      const myServers = (await blossomManager.getEnabledServers(vault.pubkey)).map(
+        (s) => s.url,
+      );
+      const candidateServers = Array.from(new Set([...item.blossomServers, ...myServers]));
+
+      let blobBytes: Uint8Array;
+      try {
+        blobBytes = await blossomManager.downloadVerified(
+          item.blobSha256,
+          candidateServers,
+        );
+      } catch (err) {
+        if (item.inlineBlobBase64) {
+          blobBytes = base64ToBytes(item.inlineBlobBase64);
+        } else {
+          throw err;
+        }
+      }
+
+      return decryptBlobEnvelope(
+        blobBytes,
+        item.blobSha256,
+        item.plaintextSha256,
+        item.encryption,
+      );
+    },
+
+    saveSharedDocumentUpdate: async (item, newText) => {
+      const { vault, signer, relaySync, blossomManager } = get();
+      if (!vault || !signer || !relaySync || !blossomManager) return null;
+
+      if (item.permission !== "edit" && item.ownerPubkey !== vault.pubkey) {
+        set({ error: "You have read-only permission on this shared document" });
+        return null;
+      }
+
+      set({ busyMessage: `Encrypting & saving shared "${item.fileName}"...`, error: null });
+      try {
+        const plaintext = new TextEncoder().encode(newText);
+        const encrypted = await encryptBlobEnvelope(plaintext);
+        const newVersionId = crypto.randomUUID();
+
+        const uploadHandle = await blossomManager.uploadAndReplicate({
+          pubkey: vault.pubkey,
+          signer,
+          fileId: item.fileId,
+          versionId: newVersionId,
+          bytes: encrypted.ciphertext,
+          expectedSha256: encrypted.blobSha256,
+          contentType: "application/octet-stream",
+        });
+
+        const verifiedServers = Object.entries(uploadHandle.result?.serverLedger ?? {})
+          .filter(([, e]) => e.status === "VERIFIED")
+          .map(([url]) => url);
+
+        const inlineBlobBase64 =
+          encrypted.ciphertext.byteLength <= 40 * 1024
+            ? bytesToBase64(encrypted.ciphertext)
+            : undefined;
+
+        if (verifiedServers.length === 0 && !inlineBlobBase64) {
+          throw new Error(
+            "Could not upload to any configured Blossom server. Add a writable Blossom server in Relays & Blossom.",
+          );
+        }
+
+        const updatedPayload: ShareGrantPayload = {
+          ...item,
+          versionId: newVersionId,
+          revision: item.revision + 1,
+          blobSha256: encrypted.blobSha256,
+          plaintextSha256: encrypted.plaintextSha256,
+          plaintextSize: plaintext.byteLength,
+          encryption: encrypted.encryption,
+          blossomServers: Array.from(new Set([...verifiedServers, ...item.blossomServers])),
+          inlineBlobBase64,
+          updatedBy: vault.pubkey,
+          updatedAt: Date.now(),
+        };
+
+        const event = await createShareGrantEvent(signer, updatedPayload, item.peerPubkey);
+        await relaySync.enqueueAndPublish(vault.pubkey, event);
+
+        const updatedItem: SharedFileItem = {
+          ...updatedPayload,
+          eventId: event.id,
+          peerPubkey: item.peerPubkey,
+          direction: item.direction,
+        };
+
+        set((state) => ({
+          sharedFiles: [
+            updatedItem,
+            ...state.sharedFiles.filter(
+              (s) => !(s.fileId === updatedItem.fileId && s.recipientPubkey === updatedItem.recipientPubkey),
+            ),
+          ],
+        }));
+
+        showToast(`Saved shared "${item.fileName}" (rev ${updatedItem.revision})`);
+        return updatedItem;
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    fetchDocChat: async (fileId, peerPubkey) => {
+      const { vault, signer, relaySync } = get();
+      if (!vault || !signer || !relaySync) return [];
+
+      const res = await relaySync.fetchEvents(vault.pubkey, {
+        kinds: [NOSTRPC_EVENT_KIND],
+        "#t": [`${DOC_CHAT_TAG_PREFIX}${fileId}`],
+        limit: 100,
+      });
+
+      const messages: DocChatMessage[] = [];
+      for (const ev of res.events) {
+        const decoded = await decodeDocChatEvent(signer, vault.pubkey, peerPubkey, ev);
+        if (decoded) messages.push(decoded);
+      }
+
+      return messages.sort((a, b) => a.createdAt - b.createdAt);
+    },
+
+    sendDocChat: async (fileId, peerPubkey, text) => {
+      const { vault, signer, relaySync } = get();
+      const trimmed = text.trim();
+      if (!vault || !signer || !relaySync || !trimmed) return null;
+
+      try {
+        const event = await createDocChatEvent(signer, fileId, peerPubkey, trimmed);
+        await relaySync.enqueueAndPublish(vault.pubkey, event);
+        return {
+          id: event.id,
+          fileId,
+          senderPubkey: vault.pubkey,
+          text: trimmed,
+          createdAt: Date.now(),
+        };
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
+      }
+    },
+
+    publishDriveFileToNostr: async (file, options) => {
+      const { vault, signer, fs, relaySync, blossomManager } = get();
+      if (!vault || !signer || !fs || !relaySync || !blossomManager) return;
+
+      const isTextDraft =
+        file.mimeType.startsWith("text/") ||
+        file.name.endsWith(".md") ||
+        file.name.endsWith(".txt");
+
+      set({
+        busyMessage: isTextDraft
+          ? `Publishing draft "${file.name}" to Nostr...`
+          : `Publishing "${file.name}" via Blossom to Nostr...`,
+        error: null,
+      });
+
+      try {
+        if (isTextDraft) {
+          const text =
+            options?.overrideText ??
+            new TextDecoder().decode(await fs.downloadFile(file.id));
+          const trimmed = text.trim();
+          if (!trimmed) {
+            throw new Error("Cannot publish an empty draft");
+          }
+
+          const event = await signer.signEvent({
+            kind: KIND_TEXT_NOTE,
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [],
+            content: trimmed,
+          });
+          const handle = await relaySync.enqueueAndPublish(vault.pubkey, event);
+          const acked = Object.entries(handle.result?.relayLedger ?? {})
+            .filter(([, e]) => e.state === "ACKED")
+            .map(([url]) => url);
+
+          const [createdNote] = extractNotesFromEvents(
+            [event],
+            new Map([[event.id, acked]]),
+          );
+          if (createdNote) {
+            set((state) => ({
+              nostrNotes: [
+                createdNote,
+                ...state.nostrNotes.filter((n) => n.id !== createdNote.id),
+              ],
+            }));
+          }
+          showToast(`Published "${file.name}" to Nostr (${acked.length} relay(s))`);
+          return;
+        }
+
+        // Media / binary file: ensure a public unencrypted copy exists on user's Blossom server
+        const versions = await fs.getVersions(file.id);
+        const currentVer = versions.find((v) => v.id === file.currentVersionId) ?? versions[0];
+        let publicUrl: string | null = null;
+        let plaintextHash = currentVer?.plaintextSha256 ?? "";
+
+        if (
+          file.visibility === "public" &&
+          currentVer &&
+          currentVer.blossomServers.length > 0
+        ) {
+          publicUrl = `${currentVer.blossomServers[0].replace(/\/+$/, "")}/${currentVer.blobSha256}`;
+        } else {
+          const plaintextBytes = await fs.downloadFile(file.id);
+          plaintextHash = await sha256Hex(plaintextBytes);
+          const uploadHandle = await blossomManager.uploadAndReplicate({
+            pubkey: vault.pubkey,
+            signer,
+            fileId: file.id,
+            versionId: `pub-${crypto.randomUUID()}`,
+            bytes: plaintextBytes,
+            expectedSha256: plaintextHash,
+            contentType: file.mimeType || "application/octet-stream",
+          });
+
+          const verifiedServer = Object.entries(uploadHandle.result?.serverLedger ?? {}).find(
+            ([, entry]) => entry.status === "VERIFIED",
+          )?.[0];
+
+          if (!verifiedServer) {
+            throw new Error(
+              "Could not upload public copy to any configured Blossom server. Check Relays & Blossom.",
+            );
+          }
+          publicUrl = `${verifiedServer.replace(/\/+$/, "")}/${plaintextHash}`;
+        }
+
+        const caption = options?.caption?.trim();
+        const content = caption ? `${caption}\n\n${publicUrl}` : publicUrl;
+
+        const imetaTag = ["imeta", `url ${publicUrl}`];
+        if (file.mimeType) imetaTag.push(`m ${file.mimeType}`);
+        if (plaintextHash) imetaTag.push(`x ${plaintextHash}`);
+
+        const event = await signer.signEvent({
+          kind: KIND_TEXT_NOTE,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [imetaTag],
+          content,
+        });
+
+        const handle = await relaySync.enqueueAndPublish(vault.pubkey, event);
+        const acked = Object.entries(handle.result?.relayLedger ?? {})
+          .filter(([, e]) => e.state === "ACKED")
+          .map(([url]) => url);
+
+        const [createdNote] = extractNotesFromEvents(
+          [event],
+          new Map([[event.id, acked]]),
+        );
+        const createdMedia = extractMediaItems([event]);
+
+        set((state) => ({
+          nostrNotes: createdNote
+            ? [createdNote, ...state.nostrNotes.filter((n) => n.id !== createdNote.id)]
+            : state.nostrNotes,
+          nostrMedia:
+            createdMedia.length > 0
+              ? [
+                  ...createdMedia,
+                  ...state.nostrMedia.filter((m) => m.url !== createdMedia[0].url),
+                ]
+              : state.nostrMedia,
+        }));
+
+        showToast(`Posted "${file.name}" to Nostr (${acked.length} relay(s))`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    clearMessages: () => set({ error: null, toast: null }),
+  };
+});
