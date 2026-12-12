@@ -241,6 +241,11 @@ interface NostrPCStore {
   sendGroupChat: (groupDoc: GroupDocItem, text: string) => Promise<GroupChatMessage | null>;
   deleteGroupDoc: (groupDoc: GroupDocItem) => Promise<void>;
   deleteSharedFile: (item: SharedFileItem) => Promise<void>;
+  saveGroupDocToDrive: (
+    groupDoc: GroupDocItem,
+    content: string,
+    revisionNumber: number,
+  ) => Promise<void>;
 
   // Filesystem mutations
   createFolder: (name: string, visibility: Visibility) => Promise<void>;
@@ -2178,6 +2183,45 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
             ? `Unshared "${item.fileName}" (NIP-09 sent). Original Drive file untouched.`
             : `Removed "${item.fileName}" from Shared Docs.`,
         );
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    saveGroupDocToDrive: async (groupDoc, content, revisionNumber) => {
+      const { fs, vault, allFolders } = get();
+      if (!fs || !vault) return;
+
+      const docsFolder =
+        allFolders.find(
+          (f) => f.name === "Documents" && f.parentId === vault.rootFolderId,
+        ) ?? allFolders.find((f) => f.id === vault.rootFolderId);
+      if (!docsFolder) return;
+
+      const dotIdx = groupDoc.fileName.lastIndexOf(".");
+      const hasExt = dotIdx > 0 && dotIdx < groupDoc.fileName.length - 1;
+      const base = hasExt ? groupDoc.fileName.slice(0, dotIdx) : groupDoc.fileName;
+      const ext = hasExt ? groupDoc.fileName.slice(dotIdx) : ".md";
+      const snapshotName = `${base} (Group Rev ${revisionNumber})${ext}`;
+
+      set({
+        busyMessage: `Saving "${snapshotName}" to My Drive (encrypted on Blossom)...`,
+        error: null,
+      });
+      try {
+        await fs.createFile(
+          docsFolder.id,
+          {
+            name: snapshotName,
+            bytes: new TextEncoder().encode(content),
+            mimeType: groupDoc.mimeType || "text/markdown",
+          },
+          { visibility: "private", tags: ["group-snapshot"] },
+        );
+        await get().refreshAll();
+        showToast(`Saved "${snapshotName}" to Documents/ (private)`);
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });
       } finally {

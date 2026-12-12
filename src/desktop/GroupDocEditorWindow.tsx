@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   GitMerge,
+  HardDrive,
   History,
   Lock,
   MessageSquare,
@@ -33,6 +34,7 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
     addGroupDocMember,
     fetchGroupDocHistory,
     saveGroupDocRevision,
+    saveGroupDocToDrive,
     fetchGroupChat,
     sendGroupChat,
     loadGroupDocs,
@@ -302,6 +304,19 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
               {saving ? "Saving..." : "Save Version"}
             </button>
           )}
+
+          <button
+            type="button"
+            disabled={loadingDoc || saving}
+            onClick={() =>
+              void saveGroupDocToDrive(liveGroupDoc, content, currentRev?.revision ?? 1)
+            }
+            title="Save a private encrypted snapshot of this group doc to your Documents/ folder on Blossom"
+            className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-40 px-2.5 py-1.5 text-sky-200 cursor-pointer"
+          >
+            <HardDrive className="h-3.5 w-3.5" />
+            Save to Drive
+          </button>
 
           <button
             type="button"
