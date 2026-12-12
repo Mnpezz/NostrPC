@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
+import { nip19 } from "nostr-tools";
 import {
   AlertTriangle,
+  Check,
   ChevronRight,
   Copy,
   FilePlus2,
@@ -90,6 +92,16 @@ export function ExplorerApp({
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [isDragging, setIsDragging] = useState(false);
+  const [copiedNpub, setCopiedNpub] = useState(false);
+
+  const myNpub = useMemo(() => {
+    if (!vault?.pubkey) return "";
+    try {
+      return nip19.npubEncode(vault.pubkey);
+    } catch {
+      return vault.pubkey;
+    }
+  }, [vault?.pubkey]);
 
   const breadcrumbs = useMemo(() => {
     const map = new Map(allFolders.map((f) => [f.id, f]));
@@ -213,14 +225,38 @@ export function ExplorerApp({
           </button>
 
           {vault && (
-            <div className="hidden md:flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] font-mono text-slate-400">
+            <button
+              type="button"
+              onClick={async () => {
+                let npub = vault.pubkey;
+                try {
+                  npub = nip19.npubEncode(vault.pubkey);
+                } catch {
+                  // fallback
+                }
+                try {
+                  await navigator.clipboard.writeText(npub);
+                  setCopiedNpub(true);
+                  setTimeout(() => setCopiedNpub(false), 2000);
+                } catch {
+                  window.prompt("Copy your Nostr npub:", npub);
+                }
+              }}
+              title="Click to copy your full npub"
+              className="hidden md:flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 hover:bg-slate-800 px-2.5 py-1 text-[11px] font-mono text-slate-300 transition cursor-pointer"
+            >
               <span
                 className={`h-2 w-2 rounded-full ${
                   authMode === "nip07" ? "bg-emerald-400" : "bg-amber-400"
                 }`}
               />
-              {vault.pubkey.slice(0, 8)}…{vault.pubkey.slice(-4)}
-            </div>
+              <span>{copiedNpub ? "Copied npub!" : `${myNpub.slice(0, 12)}…`}</span>
+              {copiedNpub ? (
+                <Check className="h-3 w-3 text-emerald-400" />
+              ) : (
+                <Copy className="h-3 w-3 text-slate-500" />
+              )}
+            </button>
           )}
 
           <button
