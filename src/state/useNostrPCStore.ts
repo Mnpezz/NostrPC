@@ -211,6 +211,7 @@ interface NostrPCStore {
     newMemberInput: string,
   ) => Promise<GroupDocItem | null>;
   fetchLatestGroupDocRevision: (groupDoc: GroupDocItem) => Promise<GroupDocRevision | null>;
+  fetchGroupDocHistory: (groupDoc: GroupDocItem) => Promise<GroupDocRevision[]>;
   saveGroupDocRevision: (
     groupDoc: GroupDocItem,
     newContent: string,
@@ -1913,29 +1914,33 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       }
     },
 
-    fetchLatestGroupDocRevision: async (groupDoc) => {
+    fetchGroupDocHistory: async (groupDoc) => {
       const { vault, relaySync } = get();
-      if (!vault || !relaySync) return null;
+      if (!vault || !relaySync) return [];
 
       const res = await relaySync.fetchEvents(vault.pubkey, {
         kinds: [NOSTRPC_EVENT_KIND],
         "#t": [`${GROUP_DOC_TAG_PREFIX}${groupDoc.groupId}`],
-        limit: 50,
+        limit: 100,
       });
 
-      let latest: GroupDocRevision | null = null;
+      const byId = new Map<string, GroupDocRevision>();
       for (const ev of res.events) {
+        if (byId.has(ev.id)) continue;
         const decoded = await decodeGroupDocRevisionEvent(groupDoc.groupKeyBase64, ev);
         if (!decoded) continue;
-        if (
-          !latest ||
-          decoded.revision > latest.revision ||
-          (decoded.revision === latest.revision && decoded.updatedAt > latest.updatedAt)
-        ) {
-          latest = decoded;
-        }
+        byId.set(ev.id, decoded);
       }
-      return latest;
+
+      return Array.from(byId.values()).sort((a, b) => {
+        if (b.revision !== a.revision) return b.revision - a.revision;
+        return b.updatedAt - a.updatedAt;
+      });
+    },
+
+    fetchLatestGroupDocRevision: async (groupDoc) => {
+      const history = await get().fetchGroupDocHistory(groupDoc);
+      return history[0] ?? null;
     },
 
     saveGroupDocRevision: async (groupDoc, newContent, nextRevision) => {

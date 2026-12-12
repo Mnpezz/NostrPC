@@ -8,6 +8,7 @@ import {
   decodeGroupDocRevisionEvent,
   decodeGroupInviteEvent,
   generateGroupKeyBase64,
+  mergeGroupDocContent,
   type GroupInvitePayload,
 } from "../sharing/groupDocs";
 
@@ -86,5 +87,22 @@ describe("v0.5 Multi-Person Group Docs & Group Chat", () => {
     const msgForBob = await decodeGroupChatEvent(bobGroup!.groupKeyBase64, carolChatEv);
     expect(msgForAlice!.text).toBe("Hey Alice and Bob, looks great!");
     expect(msgForBob!.senderPubkey).toBe(carolPk);
+  });
+
+  it("merges concurrent edits without overwriting collaborator work", () => {
+    const base = "# Notes\nLine 1";
+    const remote = "# Notes\nLine 1\nBob's addition";
+    const localAppended = "# Notes\nLine 1\nAlice's addition";
+
+    // Clean append: keeps Bob's addition and tacks Alice's new line below
+    const mergedClean = mergeGroupDocContent(base, remote, localAppended, "Alice");
+    expect(mergedClean).toBe("# Notes\nLine 1\nBob's addition\n\nAlice's addition");
+
+    // Divergent edit: preserves Bob's full version and appends Alice's below a divider
+    const localRewritten = "# Rewritten Title\nAlice changed line 1";
+    const mergedDivergent = mergeGroupDocContent(base, remote, localRewritten, "Alice");
+    expect(mergedDivergent).toContain("Bob's addition");
+    expect(mergedDivergent).toContain("Alice changed line 1");
+    expect(mergedDivergent).toContain("--- [Appended edits by Alice");
   });
 });

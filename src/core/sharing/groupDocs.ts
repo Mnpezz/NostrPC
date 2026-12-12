@@ -229,3 +229,35 @@ export async function decodeGroupChatEvent(
     createdAt: payload.createdAt,
   };
 }
+
+/**
+ * Safely combines a newer remote revision with unsaved local edits so neither
+ * collaborator's work is ever overwritten.
+ * - If local edits only appended text to `base`, appends just the new lines cleanly.
+ * - Otherwise keeps `remote` intact and appends `local` below a clear divider.
+ */
+export function mergeGroupDocContent(
+  base: string,
+  remote: string,
+  local: string,
+  authorLabel = "Collaborator",
+): string {
+  const remoteClean = remote.trimEnd();
+  const localClean = local.trim();
+
+  if (!remoteClean) return local;
+  if (!localClean || localClean === remoteClean.trim()) return remote;
+
+  if (base && local.startsWith(base)) {
+    const addedOnly = local.slice(base.length).trim();
+    if (addedOnly) {
+      return `${remoteClean}\n\n${addedOnly}`;
+    }
+  }
+
+  const stamp = new Date().toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return `${remoteClean}\n\n--- [Appended edits by ${authorLabel} · ${stamp}] ---\n${localClean}`;
+}

@@ -1,17 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  GitMerge,
+  History,
   Lock,
   MessageSquare,
   RefreshCw,
+  RotateCcw,
   Save,
   Send,
   UserPlus,
   Users,
 } from "lucide-react";
-import type {
-  GroupChatMessage,
-  GroupDocItem,
-  GroupDocRevision,
+import {
+  mergeGroupDocContent,
+  type GroupChatMessage,
+  type GroupDocItem,
+  type GroupDocRevision,
 } from "../core/sharing/groupDocs";
 import { formatShortPubkey, getProfileLabel } from "../nostr/social/contacts";
 import { useNostrPCStore } from "../state/useNostrPCStore";
@@ -26,7 +31,7 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
     contacts,
     groupDocs,
     addGroupDocMember,
-    fetchLatestGroupDocRevision,
+    fetchGroupDocHistory,
     saveGroupDocRevision,
     fetchGroupChat,
     sendGroupChat,
@@ -36,8 +41,11 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
   const liveGroupDoc =
     groupDocs.find((g) => g.groupId === initialGroupDoc.groupId) ?? initialGroupDoc;
 
+  const [history, setHistory] = useState<GroupDocRevision[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [currentRev, setCurrentRev] = useState<GroupDocRevision | null>(null);
   const [remotePendingRev, setRemotePendingRev] = useState<GroupDocRevision | null>(null);
+  const [saveBlockedByConflict, setSaveBlockedByConflict] = useState(false);
   const [content, setContent] = useState("");
   const [lastSyncedContent, setLastSyncedContent] = useState("");
   const [loadingDoc, setLoadingDoc] = useState(true);
@@ -72,14 +80,17 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
   const syncDocument = async (initial = false) => {
     if (initial) setLoadingDoc(true);
     try {
-      const latest = await fetchLatestGroupDocRevision(liveGroupDoc);
+      const revs = await fetchGroupDocHistory(liveGroupDoc);
+      setHistory(revs);
+      const latest = revs[0] ?? null;
       if (!latest) return;
 
       const prev = currentRevRef.current;
       const isNewer =
         !prev ||
-        latest.revision > prev.revision ||
-        (latest.revision === prev.revision && latest.updatedAt > prev.updatedAt);
+        latest.eventId !== prev.eventId &&
+          (latest.revision > prev.revision ||
+            (latest.revision === prev.revision && latest.updatedAt > prev.updatedAt));
 
       if (!isNewer) return;
 
@@ -93,6 +104,7 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
       setLastSyncedContent(latest.content);
       setCurrentRev(latest);
       setRemotePendingRev(null);
+      setSaveBlockedByConflict(false);
 
       if (!initial) {
         setAutoSyncNote(`Auto-synced rev ${latest.revision}`);
@@ -132,20 +144,76 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length]);
 
+  const commitSave = async (textToSave: string, baseRevNumber: number) => {
+    const saved = await saveGroupDocRevision(liveGroupDoc, textToSave, baseRevNumber + 1);
+    if (saved) {
+      setCurrentRev(saved);
+      setContent(textToSave);
+      setLastSyncedContent(textToSave);
+      setRemotePendingRev(null);
+      setSaveBlockedByConflict(false);
+      setHistory((prev) => [saved, ...prev.filter((r) => r.eventId !== saved.eventId)]);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setError(null);
     try {
+      // Pre-save conflict check: verify no one saved a newer revision while we were typing
+      const latestHistory = await fetchGroupDocHistory(liveGroupDoc);
+      setHistory(latestHistory);
+      const latestOnRelay = latestHistory[0] ?? null;
+
+      const hasConflict =
+        latestOnRelay &&
+        currentRev &&
+        latestOnRelay.eventId !== currentRev.eventId &&
+        (latestOnRelay.revision > currentRev.revision ||
+          (latestOnRelay.revision === currentRev.revision &&
+            latestOnRelay.updatedAt > currentRev.updatedAt));
+
+      if (hasConflict) {
+        setRemotePendingRev(latestOnRelay);
+        setSaveBlockedByConflict(true);
+        return;
+      }
+
       const baseRev = Math.max(
         currentRev?.revision ?? 0,
-        remotePendingRev?.revision ?? 0,
+        latestOnRelay?.revision ?? 0,
       );
-      const saved = await saveGroupDocRevision(liveGroupDoc, content, baseRev + 1);
-      if (saved) {
-        setCurrentRev(saved);
-        setLastSyncedContent(content);
-        setRemotePendingRev(null);
-      }
+      await commitSave(content, baseRev);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleMergeAndSave = async () => {
+    if (!remotePendingRev) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const merged = mergeGroupDocContent(
+        lastSyncedContent,
+        remotePendingRev.content,
+        content,
+        "You",
+      );
+      const baseRev = Math.max(currentRev?.revision ?? 0, remotePendingRev.revision);
+      await commitSave(merged, baseRev);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveSeparateVersion = async () => {
+    if (!remotePendingRev) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const baseRev = Math.max(currentRev?.revision ?? 0, remotePendingRev.revision);
+      await commitSave(content, baseRev);
     } finally {
       setSaving(false);
     }
@@ -237,6 +305,20 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
 
           <button
             type="button"
+            onClick={() => setHistoryOpen((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 cursor-pointer ${
+              historyOpen
+                ? "border-amber-500/40 bg-amber-500/20 text-amber-200"
+                : "border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
+            }`}
+            title="View and restore all saved versions"
+          >
+            <History className="h-3.5 w-3.5" />
+            History ({history.length})
+          </button>
+
+          <button
+            type="button"
             onClick={() => setChatOpen((v) => !v)}
             className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 cursor-pointer ${
               chatOpen
@@ -290,25 +372,67 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
         </form>
       )}
 
-      {/* Conflict Protection Banner */}
+      {/* Non-Destructive Conflict Protection Banner */}
       {remotePendingRev && isDirty && (
-        <div className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 text-xs text-amber-200 flex items-center justify-between gap-2">
-          <span>
-            {resolveSenderLabel(remotePendingRev.updatedBy)} saved rev{" "}
-            {remotePendingRev.revision} while you have unsaved edits.
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              setContent(remotePendingRev.content);
-              setLastSyncedContent(remotePendingRev.content);
-              setCurrentRev(remotePendingRev);
-              setRemotePendingRev(null);
-            }}
-            className="rounded bg-amber-500/25 hover:bg-amber-500/35 px-2.5 py-1 font-medium cursor-pointer shrink-0"
-          >
-            Discard Mine & Load Latest
-          </button>
+        <div
+          className={`px-4 py-2.5 border-b text-xs space-y-2 ${
+            saveBlockedByConflict
+              ? "bg-rose-500/15 border-rose-500/40 text-rose-100"
+              : "bg-amber-500/15 border-amber-500/30 text-amber-200"
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-300" />
+            <div>
+              <span className="font-semibold">
+                {saveBlockedByConflict
+                  ? "Save paused to protect collaborator's work: "
+                  : "Newer version available: "}
+              </span>
+              <span>
+                {resolveSenderLabel(remotePendingRev.updatedBy)} saved{" "}
+                <strong>rev {remotePendingRev.revision}</strong> while you were editing.
+                Choose how to combine both versions without losing anyone&apos;s changes:
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pl-6">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleMergeAndSave()}
+              className="inline-flex items-center gap-1.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-2.5 py-1 font-medium text-white cursor-pointer"
+            >
+              <GitMerge className="h-3.5 w-3.5" />
+              Keep Theirs + Append Mine Below (Recommended)
+            </button>
+
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => {
+                setContent(remotePendingRev.content);
+                setLastSyncedContent(remotePendingRev.content);
+                setCurrentRev(remotePendingRev);
+                setRemotePendingRev(null);
+                setSaveBlockedByConflict(false);
+              }}
+              className="rounded border border-amber-400/40 bg-amber-500/20 hover:bg-amber-500/30 px-2.5 py-1 font-medium text-amber-100 cursor-pointer"
+            >
+              Discard Mine & Load Rev {remotePendingRev.revision}
+            </button>
+
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSaveSeparateVersion()}
+              title="Saves your draft as the next revision while keeping their revision intact in History"
+              className="rounded border border-slate-600 bg-slate-800/80 hover:bg-slate-700 px-2.5 py-1 text-slate-200 cursor-pointer"
+            >
+              Save Mine as New Version (Keep Theirs in History)
+            </button>
+          </div>
         </div>
       )}
 
@@ -318,7 +442,7 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
         </div>
       )}
 
-      {/* Split Pane: Group Document Editor + Encrypted Group Chat */}
+      {/* Split Pane: Group Document Editor + Optional History Drawer + Encrypted Group Chat */}
       <div className="flex-1 flex min-h-0">
         <div className="flex-1 flex flex-col min-w-0">
           {loadingDoc ? (
@@ -335,6 +459,74 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
             />
           )}
         </div>
+
+        {historyOpen && (
+          <aside className="w-64 shrink-0 border-l border-slate-800 bg-slate-900/70 flex flex-col min-h-0">
+            <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
+              <span className="font-semibold text-amber-200 flex items-center gap-1.5">
+                <History className="h-3.5 w-3.5" />
+                Version History
+              </span>
+              <span className="text-[10px] text-slate-500">{history.length} saved</span>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2.5 space-y-2 text-xs">
+              {history.length === 0 ? (
+                <div className="text-center text-slate-500 py-8">No saved revisions yet.</div>
+              ) : (
+                history.map((rev) => {
+                  const isCurrent = rev.eventId === currentRev?.eventId;
+                  return (
+                    <div
+                      key={rev.eventId}
+                      className={`rounded-lg border p-2.5 space-y-1.5 ${
+                        isCurrent
+                          ? "border-indigo-500/40 bg-indigo-500/10"
+                          : "border-slate-800 bg-slate-950/60"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-semibold text-slate-200">
+                          Rev {rev.revision}
+                          {isCurrent && (
+                            <span className="ml-1.5 text-[10px] text-indigo-300 font-normal">
+                              (loaded)
+                            </span>
+                          )}
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          {new Date(rev.updatedAt).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        By {resolveSenderLabel(rev.updatedBy)}
+                      </div>
+                      <p className="text-[11px] font-mono text-slate-400 line-clamp-2 bg-slate-950/80 rounded p-1.5 border border-slate-800/80">
+                        {rev.content || "(empty)"}
+                      </p>
+                      {!isCurrent && canEdit && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setContent(rev.content);
+                            setSaveBlockedByConflict(false);
+                          }}
+                          className="w-full inline-flex items-center justify-center gap-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Load into Editor
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        )}
 
         {chatOpen && (
           <aside className="w-76 shrink-0 border-l border-slate-800 bg-slate-900/60 flex flex-col min-h-0">
