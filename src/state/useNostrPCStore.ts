@@ -2062,51 +2062,55 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       });
 
       try {
-        // Gather all events authored by us for this groupId (invites, revisions, chat)
-        const [myInvites, myRevs, myChats] = await Promise.all([
-          relaySync.fetchEvents(vault.pubkey, {
-            authors: [vault.pubkey],
-            kinds: [NOSTRPC_EVENT_KIND],
-            "#t": [GROUP_INVITE_TAG],
-            limit: 100,
-          }),
-          relaySync.fetchEvents(vault.pubkey, {
-            authors: [vault.pubkey],
-            kinds: [NOSTRPC_EVENT_KIND],
-            "#t": [`${GROUP_DOC_TAG_PREFIX}${groupDoc.groupId}`],
-            limit: 100,
-          }),
-          relaySync.fetchEvents(vault.pubkey, {
-            authors: [vault.pubkey],
-            kinds: [NOSTRPC_EVENT_KIND],
-            "#t": [`${GROUP_CHAT_TAG_PREFIX}${groupDoc.groupId}`],
-            limit: 100,
-          }),
-        ]);
+        let deletedCount = 0;
 
-        const eventIdsToDelete = new Set<string>();
-        for (const ev of myInvites.events) {
-          const dTag = ev.tags.find((t) => t[0] === "d")?.[1] ?? "";
-          if (dTag.includes(groupDoc.groupId)) {
-            eventIdsToDelete.add(ev.id);
+        // Only the owner issues NIP-09 deletions for the group doc events.
+        // Collaborators leaving should NEVER delete shared revisions other members rely on!
+        if (isOwner) {
+          const [myInvites, myRevs, myChats] = await Promise.all([
+            relaySync.fetchEvents(vault.pubkey, {
+              authors: [vault.pubkey],
+              kinds: [NOSTRPC_EVENT_KIND],
+              "#t": [GROUP_INVITE_TAG],
+              limit: 100,
+            }),
+            relaySync.fetchEvents(vault.pubkey, {
+              authors: [vault.pubkey],
+              kinds: [NOSTRPC_EVENT_KIND],
+              "#t": [`${GROUP_DOC_TAG_PREFIX}${groupDoc.groupId}`],
+              limit: 100,
+            }),
+            relaySync.fetchEvents(vault.pubkey, {
+              authors: [vault.pubkey],
+              kinds: [NOSTRPC_EVENT_KIND],
+              "#t": [`${GROUP_CHAT_TAG_PREFIX}${groupDoc.groupId}`],
+              limit: 100,
+            }),
+          ]);
+
+          const eventIdsToDelete = new Set<string>();
+          for (const ev of myInvites.events) {
+            const dTag = ev.tags.find((t) => t[0] === "d")?.[1] ?? "";
+            if (dTag.includes(groupDoc.groupId)) {
+              eventIdsToDelete.add(ev.id);
+            }
           }
-        }
-        for (const ev of myRevs.events) eventIdsToDelete.add(ev.id);
-        for (const ev of myChats.events) eventIdsToDelete.add(ev.id);
+          for (const ev of myRevs.events) eventIdsToDelete.add(ev.id);
+          for (const ev of myChats.events) eventIdsToDelete.add(ev.id);
+          deletedCount = eventIdsToDelete.size;
 
-        if (eventIdsToDelete.size > 0) {
-          const delEvent = await signer.signEvent({
-            kind: 5,
-            created_at: Math.floor(Date.now() / 1000),
-            tags: [
-              ...Array.from(eventIdsToDelete).map((id) => ["e", id]),
-              ["k", String(NOSTRPC_EVENT_KIND)],
-            ],
-            content: isOwner
-              ? "NostrPC group document deleted by owner"
-              : "NostrPC collaborator left group document",
-          });
-          await relaySync.enqueueAndPublish(vault.pubkey, delEvent);
+          if (eventIdsToDelete.size > 0) {
+            const delEvent = await signer.signEvent({
+              kind: 5,
+              created_at: Math.floor(Date.now() / 1000),
+              tags: [
+                ...Array.from(eventIdsToDelete).map((id) => ["e", id]),
+                ["k", String(NOSTRPC_EVENT_KIND)],
+              ],
+              content: "NostrPC group document deleted by owner",
+            });
+            await relaySync.enqueueAndPublish(vault.pubkey, delEvent);
+          }
         }
 
         addDismissedId(`nostrpc_dismissed_groups_${vault.pubkey}`, groupDoc.groupId);
@@ -2116,8 +2120,8 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
 
         showToast(
           isOwner
-            ? `Deleted "${groupDoc.fileName}" (NIP-09 sent for ${eventIdsToDelete.size} event(s)). Original Drive file untouched.`
-            : `Left "${groupDoc.fileName}" (NIP-09 sent for your ${eventIdsToDelete.size} event(s)).`,
+            ? `Deleted "${groupDoc.fileName}" (NIP-09 sent for ${deletedCount} event(s)). Original Drive file untouched.`
+            : `Left "${groupDoc.fileName}". Other members' document & history remain intact.`,
         );
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });

@@ -146,7 +146,7 @@ export function SharedWithMeView({
                           title={
                             isOwner
                               ? "Send NIP-09 deletion for this group doc (your original Drive file stays safe)"
-                              : "Leave this group doc and request NIP-09 deletion of your events"
+                              : "Leave this group doc without affecting the document for other members"
                           }
                           className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-2 text-xs text-rose-300 cursor-pointer"
                         >
