@@ -21,7 +21,8 @@ import {
   type Visibility,
 } from "../core/types";
 import { db } from "../storage/database/db";
-import { LocalKeySigner, Nip07Signer, type NostrSigner } from "../nostr/signer";
+import { LocalKeySigner, Nip07Signer, Nip46Signer, type NostrSigner } from "../nostr/signer";
+import { createZipArchive, type ZipEntry } from "../core/export/zip";
 import {
   NostrToolsRelayTransport,
   parseRelayListEvent,
@@ -138,7 +139,7 @@ interface NostrPCStore {
 
   // Session state
   vault: UnlockedVault | null;
-  authMode: "nip07" | "demo" | null;
+  authMode: "nip07" | "nip46" | "demo" | null;
   activeView: ActiveView;
   currentFolderId: string | null;
 
@@ -176,6 +177,7 @@ interface NostrPCStore {
 
   // Auth actions
   loginWithNip07: () => Promise<void>;
+  loginWithBunker: (bunkerUri: string) => Promise<void>;
   loginWithLocalDemo: () => Promise<void>;
   logout: () => void;
 
@@ -246,6 +248,13 @@ interface NostrPCStore {
     content: string,
     revisionNumber: number,
   ) => Promise<void>;
+  removeGroupDocMember: (
+    groupDoc: GroupDocItem,
+    memberPubkey: string,
+    currentContent: string,
+    currentRevision: number,
+  ) => Promise<GroupDocItem | null>;
+  exportDriveAsZip: () => Promise<void>;
 
   // Filesystem mutations
   createFolder: (name: string, visibility: Visibility) => Promise<void>;
@@ -283,12 +292,25 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
     }, 3500);
   };
 
-  const bootEngine = async (mode: "nip07" | "demo") => {
-    set({ busyMessage: "Unlocking NostrPC vault...", error: null });
+  const bootEngine = async (mode: "nip07" | "nip46" | "demo", bunkerUri?: string) => {
+    set({
+      busyMessage:
+        mode === "nip46"
+          ? "Connecting to NIP-46 Bunker signer..."
+          : "Unlocking NostrPC vault...",
+      error: null,
+    });
     try {
-      let signer;
+      let signer: NostrSigner;
       if (mode === "nip07") {
         signer = new Nip07Signer();
+      } else if (mode === "nip46") {
+        signer = await Nip46Signer.connect(bunkerUri ?? "", {
+          onAuthUrl: () => {
+            set({ busyMessage: "Approve connection in your NIP-46 signer window..." });
+          },
+        });
+        set({ busyMessage: "Unlocking NostrPC vault via Bunker..." });
       } else {
         let skHex = sessionStorage.getItem(DEMO_SK_STORAGE_KEY);
         let skBytes: Uint8Array;
@@ -328,7 +350,7 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       });
 
       await get().refreshAll();
-      showToast("Vault unlocked");
+      showToast(mode === "nip46" ? "Connected via NIP-46 Bunker" : "Vault unlocked");
 
       // Load existing Nostr notes, NIP-65 relays, BUD-03 servers, contacts, shared/group docs & media in background
       void get().loadNostrNotesAndMedia();
@@ -366,11 +388,13 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
     blossomServers: [],
     deletions: [],
     conflicts: [],
+
     nostrNotes: [],
     nostrReposts: [],
     nostrMedia: [],
     loadingFeed: false,
     lastFeedReport: [],
+
     contacts: [],
     loadingContacts: false,
     sharedFiles: [],
@@ -382,9 +406,14 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
     toast: null,
 
     loginWithNip07: () => bootEngine("nip07"),
+    loginWithBunker: (bunkerUri) => bootEngine("nip46", bunkerUri),
     loginWithLocalDemo: () => bootEngine("demo"),
 
     logout: () => {
+      const currentSigner = get().signer;
+      if (currentSigner instanceof Nip46Signer) {
+        void currentSigner.close();
+      }
       get().fs?.lockVault();
       get().transport?.close();
       set({
@@ -1798,16 +1827,24 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
           const decoded = await decodeGroupInviteEvent(signer, vault.pubkey, ev);
           if (!decoded) continue;
           const prev = byGroupId.get(decoded.groupId);
-          if (
-            !prev ||
-            decoded.updatedAt > prev.updatedAt ||
-            decoded.members.length > prev.members.length
+          const decodedEpoch = decoded.keyEpoch ?? 1;
+          const prevEpoch = prev?.keyEpoch ?? 1;
+
+          if (!prev || decodedEpoch > prevEpoch) {
+            // Higher keyEpoch (key rotation) authoritatively replaces key and member list
+            byGroupId.set(decoded.groupId, { ...decoded, keyEpoch: decodedEpoch });
+          } else if (
+            decodedEpoch === prevEpoch &&
+            (decoded.updatedAt > prev.updatedAt || decoded.members.length > prev.members.length)
           ) {
-            // Merge member lists so no member is dropped across updates
             const mergedMembers = Array.from(
-              new Set([...(prev?.members ?? []), ...decoded.members]),
+              new Set([...prev.members, ...decoded.members]),
             );
-            byGroupId.set(decoded.groupId, { ...decoded, members: mergedMembers });
+            byGroupId.set(decoded.groupId, {
+              ...decoded,
+              keyEpoch: decodedEpoch,
+              members: mergedMembers,
+            });
           }
         }
 
@@ -2222,6 +2259,205 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         );
         await get().refreshAll();
         showToast(`Saved "${snapshotName}" to Documents/ (private)`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    removeGroupDocMember: async (
+      groupDoc,
+      memberPubkey,
+      currentContent,
+      currentRevision,
+    ) => {
+      const { vault, signer, relaySync } = get();
+      if (!vault || !signer || !relaySync) return null;
+
+      if (groupDoc.ownerPubkey !== vault.pubkey) {
+        set({ error: "Only the group document owner can remove members and rotate the key." });
+        return null;
+      }
+      if (memberPubkey === groupDoc.ownerPubkey) {
+        set({ error: "You cannot remove the owner from the group document." });
+        return null;
+      }
+
+      set({
+        busyMessage: "Removing member & rotating AES-256-GCM DocGroupKey...",
+        error: null,
+      });
+      try {
+        const remainingMembers = groupDoc.members.filter((pk) => pk !== memberPubkey);
+        const newKey = generateGroupKeyBase64();
+        const nextEpoch = (groupDoc.keyEpoch ?? 1) + 1;
+        const now = Date.now();
+
+        const rotatedPayload: GroupInvitePayload = {
+          type: "group_invite",
+          groupId: groupDoc.groupId,
+          fileId: groupDoc.fileId,
+          fileName: groupDoc.fileName,
+          mimeType: groupDoc.mimeType,
+          ownerPubkey: groupDoc.ownerPubkey,
+          groupKeyBase64: newKey,
+          keyEpoch: nextEpoch,
+          members: remainingMembers,
+          permission: groupDoc.permission,
+          createdAt: groupDoc.createdAt,
+          updatedAt: now,
+        };
+
+        // 1. Send the rotated key ONLY to the remaining members
+        await Promise.all(
+          remainingMembers.map(async (pk) => {
+            const ev = await createGroupInviteEvent(signer, rotatedPayload, pk);
+            await relaySync.enqueueAndPublish(vault.pubkey, ev);
+          }),
+        );
+
+        // 2. Re-encrypt and publish the current document under the rotated key
+        const revEvent = await createGroupDocRevisionEvent(signer, newKey, {
+          type: "group_doc_rev",
+          groupId: groupDoc.groupId,
+          revision: currentRevision + 1,
+          content: currentContent,
+          updatedBy: vault.pubkey,
+          updatedAt: now + 1,
+        });
+        await relaySync.enqueueAndPublish(vault.pubkey, revEvent);
+
+        const updated: GroupDocItem = { ...groupDoc, ...rotatedPayload };
+        set((state) => ({
+          groupDocs: [
+            updated,
+            ...state.groupDocs.filter((g) => g.groupId !== updated.groupId),
+          ],
+        }));
+
+        showToast(
+          `Member removed & DocGroupKey rotated to epoch ${nextEpoch} (${remainingMembers.length} member(s) remaining)`,
+        );
+        return updated;
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+        return null;
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    exportDriveAsZip: async () => {
+      const { fs, vault, allFolders } = get();
+      if (!fs || !vault) return;
+
+      set({ busyMessage: "Exporting My Drive to portable .zip backup...", error: null });
+      try {
+        const folderById = new Map(allFolders.map((f) => [f.id, f]));
+        const resolveFolderPath = (folderId: string): string => {
+          const parts: string[] = [];
+          let curr = folderById.get(folderId);
+          let guard = 0;
+          while (curr && curr.parentId !== null && guard < 32) {
+            parts.unshift(curr.name.replace(/[/\\]/g, "_"));
+            curr = folderById.get(curr.parentId);
+            guard++;
+          }
+          return parts.join("/");
+        };
+
+        const activeFiles = await db.files
+          .where("pubkey")
+          .equals(vault.pubkey)
+          .filter((f) => f.status === "active")
+          .toArray();
+
+        const entries: ZipEntry[] = [];
+        const manifestFiles: Array<{
+          id: string;
+          path: string;
+          mimeType: string;
+          size: number;
+          visibility: Visibility;
+          tags: string[];
+          updatedAt: number;
+          exported: boolean;
+          error?: string;
+        }> = [];
+
+        for (let i = 0; i < activeFiles.length; i++) {
+          const file = activeFiles[i];
+          set({
+            busyMessage: `Exporting (${i + 1}/${activeFiles.length}): ${file.name}...`,
+          });
+          const folderPath = resolveFolderPath(file.parentId);
+          const safeName = file.name.replace(/[/\\]/g, "_");
+          const zipPath = folderPath ? `${folderPath}/${safeName}` : safeName;
+
+          try {
+            const bytes = await fs.downloadFile(file.id);
+            entries.push({
+              path: zipPath,
+              data: bytes,
+              modifiedAt: new Date(file.updatedAt),
+            });
+            manifestFiles.push({
+              id: file.id,
+              path: zipPath,
+              mimeType: file.mimeType,
+              size: bytes.byteLength,
+              visibility: file.visibility,
+              tags: file.tags,
+              updatedAt: file.updatedAt,
+              exported: true,
+            });
+          } catch (err) {
+            manifestFiles.push({
+              id: file.id,
+              path: zipPath,
+              mimeType: file.mimeType,
+              size: file.size,
+              visibility: file.visibility,
+              tags: file.tags,
+              updatedAt: file.updatedAt,
+              exported: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+
+        const manifest = {
+          app: "NostrPC",
+          specVersion: "0.6",
+          exportedAt: new Date().toISOString(),
+          pubkey: vault.pubkey,
+          folderCount: allFolders.length,
+          fileCount: activeFiles.length,
+          exportedCount: entries.length,
+          files: manifestFiles,
+        };
+        entries.push({
+          path: "nostrpc-manifest.json",
+          data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+          modifiedAt: new Date(),
+        });
+
+        const zipBytes = createZipArchive(entries);
+        const blob = new Blob([zipBytes], { type: "application/zip" });
+        const url = URL.createObjectURL(blob);
+        const dateSlug = new Date().toISOString().slice(0, 10);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `nostrpc-drive-backup-${dateSlug}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+
+        showToast(
+          `Exported ${entries.length - 1} file(s) + manifest to nostrpc-drive-backup-${dateSlug}.zip`,
+        );
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });
       } finally {

@@ -23,9 +23,12 @@ import { useNostrPCStore } from "../../state/useNostrPCStore";
 type PreviewTab = "drive" | "group" | "notes" | "shadow" | "network";
 
 export function LoginScreen() {
-  const { loginWithNip07, loginWithLocalDemo, busyMessage, error } = useNostrPCStore();
+  const { loginWithNip07, loginWithBunker, loginWithLocalDemo, busyMessage, error } =
+    useNostrPCStore();
   const hasNip07 = Nip07Signer.isAvailable();
   const [previewTab, setPreviewTab] = useState<PreviewTab>("drive");
+  const [bunkerOpen, setBunkerOpen] = useState(false);
+  const [bunkerUri, setBunkerUri] = useState("");
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-slate-100 flex flex-col">
@@ -39,7 +42,7 @@ export function LoginScreen() {
             <div className="flex items-center gap-2">
               <h1 className="text-base font-bold tracking-tight text-slate-100">NostrPC</h1>
               <span className="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-300">
-                v0.5 · Open Source
+                v0.6 · Open Source
               </span>
             </div>
             <p className="text-[11px] text-slate-400">
@@ -61,6 +64,19 @@ export function LoginScreen() {
           <button
             type="button"
             disabled={Boolean(busyMessage)}
+            onClick={() => setBunkerOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition cursor-pointer ${
+              bunkerOpen
+                ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-200"
+                : "border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-200"
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+            Bunker (NIP-46)
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(busyMessage)}
             onClick={() => void loginWithLocalDemo()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 disabled:opacity-50 px-3.5 py-2 text-xs font-medium text-slate-200 transition cursor-pointer"
           >
@@ -77,6 +93,36 @@ export function LoginScreen() {
           </a>
         </div>
       </header>
+
+      {/* Collapsible NIP-46 Remote Signer (Bunker) Bar */}
+      {bunkerOpen && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (bunkerUri.trim()) void loginWithBunker(bunkerUri);
+          }}
+          className="border-b border-emerald-500/30 bg-slate-900/95 px-4 sm:px-6 py-3 flex flex-wrap items-center gap-2.5 text-xs"
+        >
+          <span className="font-semibold text-emerald-300 flex items-center gap-1.5 shrink-0">
+            <ShieldCheck className="h-4 w-4" />
+            NIP-46 Remote Signer (Amber, nsecBunker, Primal):
+          </span>
+          <input
+            type="text"
+            value={bunkerUri}
+            onChange={(e) => setBunkerUri(e.target.value)}
+            placeholder="Paste bunker://<pubkey>?relay=wss://...&secret=... or name@domain.com"
+            className="flex-1 min-w-64 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+          />
+          <button
+            type="submit"
+            disabled={!bunkerUri.trim() || Boolean(busyMessage)}
+            className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-4 py-1.5 font-semibold text-white cursor-pointer"
+          >
+            {busyMessage ? "Connecting..." : "Connect Bunker"}
+          </button>
+        </form>
+      )}
 
       {error && (
         <div className="mx-auto mt-3 max-w-5xl w-full px-4">

@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Save,
   Send,
+  UserMinus,
   UserPlus,
   Users,
 } from "lucide-react";
@@ -32,6 +33,7 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
     contacts,
     groupDocs,
     addGroupDocMember,
+    removeGroupDocMember,
     fetchGroupDocHistory,
     saveGroupDocRevision,
     saveGroupDocToDrive,
@@ -42,9 +44,11 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
 
   const liveGroupDoc =
     groupDocs.find((g) => g.groupId === initialGroupDoc.groupId) ?? initialGroupDoc;
+  const isOwner = liveGroupDoc.ownerPubkey === vault?.pubkey;
 
   const [history, setHistory] = useState<GroupDocRevision[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
   const [currentRev, setCurrentRev] = useState<GroupDocRevision | null>(null);
   const [remotePendingRev, setRemotePendingRev] = useState<GroupDocRevision | null>(null);
   const [saveBlockedByConflict, setSaveBlockedByConflict] = useState(false);
@@ -255,10 +259,16 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
           <span className="font-semibold text-slate-100 truncate">
             {liveGroupDoc.fileName}
           </span>
-          <span className="inline-flex items-center gap-1 rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] text-indigo-200">
+          <button
+            type="button"
+            onClick={() => setMembersOpen((v) => !v)}
+            title="View members & rotate DocGroupKey"
+            className="inline-flex items-center gap-1 rounded-full border border-indigo-500/30 bg-indigo-500/15 hover:bg-indigo-500/25 px-2 py-0.5 text-[10px] text-indigo-200 cursor-pointer"
+          >
             <Users className="h-3 w-3" />
             {liveGroupDoc.members.length} members · rev {currentRev?.revision ?? 1}
-          </span>
+            {(liveGroupDoc.keyEpoch ?? 1) > 1 && ` · key v${liveGroupDoc.keyEpoch}`}
+          </button>
           {isDirty && (
             <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] text-amber-300">
               Unsaved edits
@@ -346,6 +356,64 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
           </button>
         </div>
       </div>
+
+      {/* Inline Members & Key Rotation Panel */}
+      {membersOpen && (
+        <div className="px-4 py-2.5 border-b border-slate-800 bg-slate-900/90 space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-indigo-200 flex items-center gap-1.5">
+              <Users className="h-3.5 w-3.5" />
+              Group Members ({liveGroupDoc.members.length}) · Key Epoch{" "}
+              {liveGroupDoc.keyEpoch ?? 1}
+            </span>
+            <span className="text-[10px] text-slate-400">
+              {isOwner
+                ? "Removing a member rotates the AES-256-GCM key for all remaining members."
+                : "Only the document owner can remove members & rotate keys."}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {liveGroupDoc.members.map((pk) => {
+              const memberIsOwner = pk === liveGroupDoc.ownerPubkey;
+              return (
+                <div
+                  key={pk}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/80 px-2.5 py-1"
+                >
+                  <span className="text-slate-200">{resolveSenderLabel(pk)}</span>
+                  {memberIsOwner && (
+                    <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                      Owner
+                    </span>
+                  )}
+                  {isOwner && !memberIsOwner && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={async () => {
+                        const updated = await removeGroupDocMember(
+                          liveGroupDoc,
+                          pk,
+                          content,
+                          currentRev?.revision ?? 1,
+                        );
+                        if (updated) {
+                          void syncDocument(false);
+                        }
+                      }}
+                      title="Remove this member and rotate the DocGroupKey so they cannot decrypt future edits or chat"
+                      className="inline-flex items-center gap-1 rounded bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 px-1.5 py-0.5 text-[10px] text-rose-300 cursor-pointer"
+                    >
+                      <UserMinus className="h-3 w-3" />
+                      Remove &amp; Rotate Key
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Inline Add Member Bar */}
       {addingMember && (

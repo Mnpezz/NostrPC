@@ -25,6 +25,7 @@ export interface GroupInvitePayload {
   mimeType: string;
   ownerPubkey: string;
   groupKeyBase64: string; // 32-byte AES-256-GCM DocGroupKey
+  keyEpoch?: number; // Increments on every key rotation (default 1)
   members: string[]; // All collaborator pubkeys (including owner)
   permission: "read" | "edit";
   createdAt: number;

@@ -105,4 +105,69 @@ describe("v0.5 Multi-Person Group Docs & Group Chat", () => {
     expect(mergedDivergent).toContain("Alice changed line 1");
     expect(mergedDivergent).toContain("--- [Appended edits by Alice");
   });
+
+  it("rotates DocGroupKey on member removal so removed member cannot decrypt future edits or chat", async () => {
+    const alice = new LocalKeySigner();
+    const bob = new LocalKeySigner();
+    const carol = new LocalKeySigner();
+    const alicePk = await alice.getPublicKey();
+    const bobPk = await bob.getPublicKey();
+    const carolPk = await carol.getPublicKey();
+
+    const groupId = crypto.randomUUID();
+    const oldKey = generateGroupKeyBase64();
+    const newKey = generateGroupKeyBase64();
+    expect(newKey).not.toBe(oldKey);
+
+    const now = Date.now();
+    // Alice removes Carol and rotates to keyEpoch 2 for [alice, bob]
+    const rotatedInvite: GroupInvitePayload = {
+      type: "group_invite",
+      groupId,
+      fileId: "file-rotate",
+      fileName: "secret-plan.md",
+      mimeType: "text/markdown",
+      ownerPubkey: alicePk,
+      groupKeyBase64: newKey,
+      keyEpoch: 2,
+      members: [alicePk, bobPk],
+      permission: "edit",
+      createdAt: now,
+      updatedAt: now + 5000,
+    };
+
+    const bobRotatedEv = await createGroupInviteEvent(alice, rotatedInvite, bobPk);
+    const bobGroupV2 = await decodeGroupInviteEvent(bob, bobPk, bobRotatedEv);
+    expect(bobGroupV2!.keyEpoch).toBe(2);
+    expect(bobGroupV2!.members).toEqual([alicePk, bobPk]);
+    expect(bobGroupV2!.members).not.toContain(carolPk);
+
+    // Alice publishes a new revision and chat under the rotated key
+    const postRotateRev = await createGroupDocRevisionEvent(alice, newKey, {
+      type: "group_doc_rev",
+      groupId,
+      revision: 3,
+      content: "Confidential post-rotation update",
+      updatedBy: alicePk,
+      updatedAt: now + 6000,
+    });
+    const postRotateChat = await createGroupChatEvent(
+      bob,
+      groupId,
+      bobGroupV2!.groupKeyBase64,
+      "Only Alice and Bob can read this",
+    );
+
+    // Bob can decrypt Alice's revision; Alice can decrypt Bob's chat
+    expect((await decodeGroupDocRevisionEvent(bobGroupV2!.groupKeyBase64, postRotateRev))!.content).toBe(
+      "Confidential post-rotation update",
+    );
+    expect((await decodeGroupChatEvent(newKey, postRotateChat))!.text).toBe(
+      "Only Alice and Bob can read this",
+    );
+
+    // Carol (who only has oldKey) CANNOT decrypt either event
+    expect(await decodeGroupDocRevisionEvent(oldKey, postRotateRev)).toBeNull();
+    expect(await decodeGroupChatEvent(oldKey, postRotateChat)).toBeNull();
+  });
 });
