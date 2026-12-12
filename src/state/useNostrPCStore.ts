@@ -107,6 +107,26 @@ export type ActiveView =
 
 const DEMO_SK_STORAGE_KEY = "nostrpc_demo_sk_hex";
 
+function getDismissedSet(storageKey: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return new Set();
+    return new Set(JSON.parse(raw) as string[]);
+  } catch {
+    return new Set();
+  }
+}
+
+function addDismissedId(storageKey: string, id: string): void {
+  try {
+    const set = getDismissedSet(storageKey);
+    set.add(id);
+    localStorage.setItem(storageKey, JSON.stringify(Array.from(set)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 interface NostrPCStore {
   // Engine instances (kept outside React render tree)
   fs: NostrPCFS | null;
@@ -219,6 +239,8 @@ interface NostrPCStore {
   ) => Promise<GroupDocRevision | null>;
   fetchGroupChat: (groupDoc: GroupDocItem) => Promise<GroupChatMessage[]>;
   sendGroupChat: (groupDoc: GroupDocItem, text: string) => Promise<GroupChatMessage | null>;
+  deleteGroupDoc: (groupDoc: GroupDocItem) => Promise<void>;
+  deleteSharedFile: (item: SharedFileItem) => Promise<void>;
 
   // Filesystem mutations
   createFolder: (name: string, visibility: Visibility) => Promise<void>;
@@ -1355,9 +1377,10 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
           }
         }
 
-        const sharedFiles = Array.from(latestByKey.values()).sort(
-          (a, b) => b.updatedAt - a.updatedAt,
-        );
+        const dismissed = getDismissedSet(`nostrpc_dismissed_shared_${vault.pubkey}`);
+        const sharedFiles = Array.from(latestByKey.values())
+          .filter((item) => !dismissed.has(`${item.fileId}:${item.recipientPubkey}`))
+          .sort((a, b) => b.updatedAt - a.updatedAt);
         set({ sharedFiles });
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });
@@ -1783,8 +1806,11 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
           }
         }
 
+        const dismissedGroups = getDismissedSet(`nostrpc_dismissed_groups_${vault.pubkey}`);
         set({
-          groupDocs: Array.from(byGroupId.values()).sort((a, b) => b.updatedAt - a.updatedAt),
+          groupDocs: Array.from(byGroupId.values())
+            .filter((g) => !dismissedGroups.has(g.groupId))
+            .sort((a, b) => b.updatedAt - a.updatedAt),
         });
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });
@@ -2020,6 +2046,138 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });
         return null;
+      }
+    },
+
+    deleteGroupDoc: async (groupDoc) => {
+      const { vault, signer, relaySync } = get();
+      if (!vault || !signer || !relaySync) return;
+
+      const isOwner = groupDoc.ownerPubkey === vault.pubkey;
+      set({
+        busyMessage: isOwner
+          ? `Deleting group doc "${groupDoc.fileName}" (NIP-09)...`
+          : `Leaving group doc "${groupDoc.fileName}"...`,
+        error: null,
+      });
+
+      try {
+        // Gather all events authored by us for this groupId (invites, revisions, chat)
+        const [myInvites, myRevs, myChats] = await Promise.all([
+          relaySync.fetchEvents(vault.pubkey, {
+            authors: [vault.pubkey],
+            kinds: [NOSTRPC_EVENT_KIND],
+            "#t": [GROUP_INVITE_TAG],
+            limit: 100,
+          }),
+          relaySync.fetchEvents(vault.pubkey, {
+            authors: [vault.pubkey],
+            kinds: [NOSTRPC_EVENT_KIND],
+            "#t": [`${GROUP_DOC_TAG_PREFIX}${groupDoc.groupId}`],
+            limit: 100,
+          }),
+          relaySync.fetchEvents(vault.pubkey, {
+            authors: [vault.pubkey],
+            kinds: [NOSTRPC_EVENT_KIND],
+            "#t": [`${GROUP_CHAT_TAG_PREFIX}${groupDoc.groupId}`],
+            limit: 100,
+          }),
+        ]);
+
+        const eventIdsToDelete = new Set<string>();
+        for (const ev of myInvites.events) {
+          const dTag = ev.tags.find((t) => t[0] === "d")?.[1] ?? "";
+          if (dTag.includes(groupDoc.groupId)) {
+            eventIdsToDelete.add(ev.id);
+          }
+        }
+        for (const ev of myRevs.events) eventIdsToDelete.add(ev.id);
+        for (const ev of myChats.events) eventIdsToDelete.add(ev.id);
+
+        if (eventIdsToDelete.size > 0) {
+          const delEvent = await signer.signEvent({
+            kind: 5,
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [
+              ...Array.from(eventIdsToDelete).map((id) => ["e", id]),
+              ["k", String(NOSTRPC_EVENT_KIND)],
+            ],
+            content: isOwner
+              ? "NostrPC group document deleted by owner"
+              : "NostrPC collaborator left group document",
+          });
+          await relaySync.enqueueAndPublish(vault.pubkey, delEvent);
+        }
+
+        addDismissedId(`nostrpc_dismissed_groups_${vault.pubkey}`, groupDoc.groupId);
+        set((state) => ({
+          groupDocs: state.groupDocs.filter((g) => g.groupId !== groupDoc.groupId),
+        }));
+
+        showToast(
+          isOwner
+            ? `Deleted "${groupDoc.fileName}" (NIP-09 sent for ${eventIdsToDelete.size} event(s)). Original Drive file untouched.`
+            : `Left "${groupDoc.fileName}" (NIP-09 sent for your ${eventIdsToDelete.size} event(s)).`,
+        );
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    deleteSharedFile: async (item) => {
+      const { vault, signer, relaySync } = get();
+      if (!vault || !signer || !relaySync) return;
+
+      const isOwner = item.ownerPubkey === vault.pubkey;
+      set({ busyMessage: `Removing shared file "${item.fileName}"...`, error: null });
+      try {
+        // Send NIP-09 Kind 5 for our own share grant event(s) for this file + recipient
+        const myGrants = await relaySync.fetchEvents(vault.pubkey, {
+          authors: [vault.pubkey],
+          kinds: [NOSTRPC_EVENT_KIND],
+          "#t": [SHARE_TAG],
+          limit: 100,
+        });
+
+        const matchingIds = myGrants.events
+          .filter((ev) => {
+            const dTag = ev.tags.find((t) => t[0] === "d")?.[1] ?? "";
+            return dTag.includes(item.fileId) && dTag.includes(item.recipientPubkey);
+          })
+          .map((ev) => ev.id);
+
+        if (matchingIds.length > 0) {
+          const delEvent = await signer.signEvent({
+            kind: 5,
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [
+              ...matchingIds.map((id) => ["e", id]),
+              ["k", String(NOSTRPC_EVENT_KIND)],
+            ],
+            content: "NostrPC shared file removed",
+          });
+          await relaySync.enqueueAndPublish(vault.pubkey, delEvent);
+        }
+
+        const key = `${item.fileId}:${item.recipientPubkey}`;
+        addDismissedId(`nostrpc_dismissed_shared_${vault.pubkey}`, key);
+        set((state) => ({
+          sharedFiles: state.sharedFiles.filter(
+            (s) => `${s.fileId}:${s.recipientPubkey}` !== key,
+          ),
+        }));
+
+        showToast(
+          isOwner
+            ? `Unshared "${item.fileName}" (NIP-09 sent). Original Drive file untouched.`
+            : `Removed "${item.fileName}" from Shared Docs.`,
+        );
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
       }
     },
 
