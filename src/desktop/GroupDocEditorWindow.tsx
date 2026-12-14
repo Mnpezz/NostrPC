@@ -61,7 +61,9 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
   const [addingMember, setAddingMember] = useState(false);
   const [memberInput, setMemberInput] = useState("");
 
-  const [chatOpen, setChatOpen] = useState(true);
+  const [chatOpen, setChatOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 768,
+  );
   const [messages, setMessages] = useState<GroupChatMessage[]>([]);
   const [chatDraft, setChatDraft] = useState("");
   const [sendingChat, setSendingChat] = useState(false);
@@ -526,7 +528,7 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
       )}
 
       {/* Split Pane: Group Document Editor + Optional History Drawer + Encrypted Group Chat */}
-      <div className="flex-1 flex min-h-0">
+      <div className="flex-1 flex min-h-0 relative">
         <div className="flex-1 flex flex-col min-w-0">
           {loadingDoc ? (
             <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
@@ -544,7 +546,7 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
         </div>
 
         {historyOpen && (
-          <aside className="w-64 shrink-0 border-l border-slate-800 bg-slate-900/70 flex flex-col min-h-0">
+          <aside className="absolute md:static inset-0 md:inset-auto z-20 w-full md:w-64 shrink-0 border-l border-slate-800 bg-slate-900/95 md:bg-slate-900/70 flex flex-col min-h-0">
             <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
               <span className="font-semibold text-amber-200 flex items-center gap-1.5">
                 <History className="h-3.5 w-3.5" />
@@ -612,7 +614,7 @@ export function GroupDocEditorWindow({ initialGroupDoc }: GroupDocEditorWindowPr
         )}
 
         {chatOpen && (
-          <aside className="w-76 shrink-0 border-l border-slate-800 bg-slate-900/60 flex flex-col min-h-0">
+          <aside className="absolute md:static inset-0 md:inset-auto z-20 w-full md:w-76 shrink-0 border-l border-slate-800 bg-slate-900/95 md:bg-slate-900/60 flex flex-col min-h-0">
             <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
               <span className="font-semibold text-slate-200 flex items-center gap-1.5">
                 <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />

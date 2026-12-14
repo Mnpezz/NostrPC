@@ -79,7 +79,7 @@ export function FileInspector({
         : Globe;
 
   return (
-    <aside className="w-80 shrink-0 border-l border-slate-800 bg-slate-900/70 flex flex-col overflow-y-auto">
+    <aside className="w-full md:w-80 shrink-0 border-l border-slate-800 bg-slate-900/95 md:bg-slate-900/70 flex flex-col overflow-y-auto">
       <div className="p-4 border-b border-slate-800 flex items-start justify-between gap-2">
         <div className="min-w-0">
           {renaming ? (

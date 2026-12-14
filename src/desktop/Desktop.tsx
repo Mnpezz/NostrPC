@@ -494,7 +494,7 @@ export function Desktop() {
   return (
     <div
       onClick={() => startOpen && setStartOpen(false)}
-      className="h-screen w-screen overflow-hidden relative bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-slate-100"
+      className="h-[100dvh] w-screen overflow-hidden relative bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-slate-100"
     >
       {/* Open OS Windows */}
       {windows.map((win) => (
@@ -571,7 +571,7 @@ export function Desktop() {
       {startOpen && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="fixed bottom-14 left-3 z-[9998] w-80 rounded-xl border border-slate-700/80 bg-slate-900/95 backdrop-blur-xl shadow-2xl p-3 space-y-2"
+          className="fixed bottom-14 left-3 z-[9998] w-[calc(100vw-24px)] max-w-80 rounded-xl border border-slate-700/80 bg-slate-900/95 backdrop-blur-xl shadow-2xl p-3 space-y-2"
         >
           <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
             NostrPC Applications

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Maximize2, Minimize2, Minus, X } from "lucide-react";
 
 export interface WindowFrameProps {
@@ -29,6 +29,9 @@ export function WindowFrame({
 }: WindowFrameProps) {
   const [pos, setPos] = useState(initialPos);
   const [maximized, setMaximized] = useState(false);
+  const [isMobile, setIsMobile] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 768,
+  );
   const dragState = useRef<{
     startX: number;
     startY: number;
@@ -36,10 +39,18 @@ export function WindowFrame({
     origY: number;
   } | null>(null);
 
+  useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 768);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   if (minimized) return null;
 
+  const isFullscreen = maximized || isMobile;
+
   const handlePointerDown = (e: React.PointerEvent) => {
-    if (maximized) return;
+    if (isFullscreen) return;
     if ((e.target as HTMLElement).closest("button")) return;
     onFocus();
     dragState.current = {
@@ -69,8 +80,8 @@ export function WindowFrame({
     <div
       onMouseDown={onFocus}
       style={
-        maximized
-          ? { zIndex, top: 0, left: 0, width: "100%", height: "calc(100vh - 48px)" }
+        isFullscreen
+          ? { zIndex, top: 0, left: 0, width: "100%", height: "calc(100dvh - 48px)" }
           : {
               zIndex,
               top: `${pos.y}px`,
@@ -78,11 +89,11 @@ export function WindowFrame({
               width: `${initialSize.w}px`,
               height: `${initialSize.h}px`,
               maxWidth: "calc(100vw - 16px)",
-              maxHeight: "calc(100vh - 64px)",
+              maxHeight: "calc(100dvh - 64px)",
             }
       }
       className={`fixed flex flex-col border border-slate-700/80 bg-slate-950/95 shadow-2xl backdrop-blur-md overflow-hidden ${
-        maximized ? "rounded-none" : "rounded-xl"
+        isFullscreen ? "rounded-none border-x-0 border-t-0" : "rounded-xl"
       }`}
     >
       {/* Window Titlebar */}
@@ -90,8 +101,10 @@ export function WindowFrame({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onDoubleClick={() => setMaximized((m) => !m)}
-        className="h-10 shrink-0 bg-slate-900/95 border-b border-slate-800 px-3 flex items-center justify-between select-none cursor-grab active:cursor-grabbing"
+        onDoubleClick={() => !isMobile && setMaximized((m) => !m)}
+        className={`h-10 shrink-0 bg-slate-900/95 border-b border-slate-800 px-3 flex items-center justify-between select-none ${
+          isFullscreen ? "" : "cursor-grab active:cursor-grabbing"
+        }`}
       >
         <div className="flex items-center gap-2 min-w-0 text-xs font-medium text-slate-200">
           {icon}
@@ -107,18 +120,20 @@ export function WindowFrame({
           >
             <Minus className="h-3.5 w-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={() => setMaximized((m) => !m)}
-            title={maximized ? "Restore" : "Maximize"}
-            className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer"
-          >
-            {maximized ? (
-              <Minimize2 className="h-3.5 w-3.5" />
-            ) : (
-              <Maximize2 className="h-3.5 w-3.5" />
-            )}
-          </button>
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={() => setMaximized((m) => !m)}
+              title={maximized ? "Restore" : "Maximize"}
+              className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer"
+            >
+              {maximized ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}

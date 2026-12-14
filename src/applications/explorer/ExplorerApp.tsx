@@ -88,7 +88,9 @@ export function ExplorerApp({
     clearMessages,
   } = useNostrPCStore();
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 768,
+  );
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [droppedFile, setDroppedFile] = useState<File | null>(null);
   const [creatingFolder, setCreatingFolder] = useState(false);
@@ -125,11 +127,11 @@ export function ExplorerApp({
   return (
     <div
       className={`${
-        embedded ? "h-full w-full" : "h-screen w-screen"
+        embedded ? "h-full w-full" : "h-[100dvh] w-screen"
       } flex flex-col bg-slate-950 text-slate-100 overflow-hidden`}
     >
       {/* Top Toolbar */}
-      <header className="h-12 shrink-0 border-b border-slate-800 bg-slate-900/90 px-4 flex items-center justify-between gap-4">
+      <header className="min-h-12 shrink-0 border-b border-slate-800 bg-slate-900/90 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
@@ -181,7 +183,7 @@ export function ExplorerApp({
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           {activeView === "explorer" && (
             <>
               {onNewDriveNote && currentFolderId && (
@@ -307,8 +309,29 @@ export function ExplorerApp({
       )}
 
       {/* Main Body */}
-      <div className="flex-1 flex min-h-0">
-        {sidebarOpen && <Sidebar />}
+      <div className="flex-1 flex min-h-0 relative">
+        {sidebarOpen && (
+          <>
+            <div
+              onClick={() => setSidebarOpen(false)}
+              className="md:hidden fixed inset-0 z-20 bg-black/50 backdrop-blur-[1px]"
+            />
+            <div
+              onClick={(e) => {
+                if (
+                  typeof window !== "undefined" &&
+                  window.innerWidth < 768 &&
+                  (e.target as HTMLElement).closest("button")
+                ) {
+                  setSidebarOpen(false);
+                }
+              }}
+              className="absolute md:static inset-y-0 left-0 z-30 flex h-full"
+            >
+              <Sidebar />
+            </div>
+          </>
+        )}
 
         <main
           className={`flex-1 overflow-y-auto relative ${
@@ -385,11 +408,11 @@ export function ExplorerApp({
                   <table className="w-full text-left text-sm">
                     <thead className="border-b border-slate-800 bg-slate-900/80 text-[11px] uppercase tracking-wider text-slate-500">
                       <tr>
-                        <th className="py-2.5 px-4 font-medium">Name</th>
-                        <th className="py-2.5 px-4 font-medium">Privacy</th>
-                        <th className="py-2.5 px-4 font-medium">Size</th>
-                        <th className="py-2.5 px-4 font-medium">Modified</th>
-                        <th className="py-2.5 px-4 font-medium text-right">Actions</th>
+                        <th className="py-2.5 px-3 sm:px-4 font-medium">Name</th>
+                        <th className="py-2.5 px-4 font-medium hidden sm:table-cell">Privacy</th>
+                        <th className="py-2.5 px-3 sm:px-4 font-medium">Size</th>
+                        <th className="py-2.5 px-4 font-medium hidden md:table-cell">Modified</th>
+                        <th className="py-2.5 px-3 sm:px-4 font-medium text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
@@ -400,18 +423,18 @@ export function ExplorerApp({
                           onClick={() => void openFolder(folder.id)}
                           className="hover:bg-slate-800/50 transition cursor-pointer"
                         >
-                          <td className="py-2.5 px-4 flex items-center gap-2.5 font-medium text-slate-200">
+                          <td className="py-2.5 px-3 sm:px-4 flex items-center gap-2.5 font-medium text-slate-200">
                             <Folder className="h-4 w-4 text-amber-400 shrink-0" />
                             <span className="truncate">{folder.name}</span>
                           </td>
-                          <td className="py-2.5 px-4 text-xs text-slate-400 capitalize">
+                          <td className="py-2.5 px-4 text-xs text-slate-400 capitalize hidden sm:table-cell">
                             {folder.visibility}
                           </td>
-                          <td className="py-2.5 px-4 text-xs text-slate-500">—</td>
-                          <td className="py-2.5 px-4 text-xs text-slate-400">
+                          <td className="py-2.5 px-3 sm:px-4 text-xs text-slate-500">—</td>
+                          <td className="py-2.5 px-4 text-xs text-slate-400 hidden md:table-cell">
                             {new Date(folder.updatedAt).toLocaleString()}
                           </td>
-                          <td className="py-2.5 px-4 text-right text-xs text-slate-600">—</td>
+                          <td className="py-2.5 px-3 sm:px-4 text-right text-xs text-slate-600">—</td>
                         </tr>
                       ))}
 
@@ -433,28 +456,28 @@ export function ExplorerApp({
                                 : "hover:bg-slate-800/50"
                             }`}
                           >
-                            <td className="py-2.5 px-4 flex items-center gap-2.5 text-slate-200">
+                            <td className="py-2.5 px-3 sm:px-4 flex items-center gap-2.5 text-slate-200 max-w-[180px] sm:max-w-none">
                               <FileText className="h-4 w-4 text-indigo-400 shrink-0" />
                               <span className="truncate">{file.name}</span>
                               {file.tags.length > 0 && (
-                                <span className="text-[10px] text-slate-500">
+                                <span className="hidden sm:inline text-[10px] text-slate-500">
                                   #{file.tags[0]}
                                 </span>
                               )}
                             </td>
-                            <td className="py-2.5 px-4 text-xs text-slate-400">
+                            <td className="py-2.5 px-4 text-xs text-slate-400 hidden sm:table-cell">
                               <span className="inline-flex items-center gap-1 capitalize">
                                 <VisIcon className="h-3 w-3" />
                                 {file.visibility}
                               </span>
                             </td>
-                            <td className="py-2.5 px-4 text-xs text-slate-400">
+                            <td className="py-2.5 px-3 sm:px-4 text-xs text-slate-400 whitespace-nowrap">
                               {formatBytes(file.size)}
                             </td>
-                            <td className="py-2.5 px-4 text-xs text-slate-400">
+                            <td className="py-2.5 px-4 text-xs text-slate-400 hidden md:table-cell">
                               {new Date(file.updatedAt).toLocaleString()}
                             </td>
-                            <td className="py-2.5 px-4 text-right">
+                            <td className="py-2.5 px-3 sm:px-4 text-right">
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -602,12 +625,14 @@ export function ExplorerApp({
         </main>
 
         {activeView === "explorer" && selectedFile && (
-          <FileInspector
-            file={selectedFile}
-            onEditFile={onEditDriveFile}
-            onOpenSharedDoc={onOpenSharedDoc}
-            onOpenGroupDoc={onOpenGroupDoc}
-          />
+          <div className="absolute md:static inset-0 md:inset-auto z-20 flex justify-end bg-slate-950/95 md:bg-transparent">
+            <FileInspector
+              file={selectedFile}
+              onEditFile={onEditDriveFile}
+              onOpenSharedDoc={onOpenSharedDoc}
+              onOpenGroupDoc={onOpenGroupDoc}
+            />
+          </div>
         )}
       </div>
 
