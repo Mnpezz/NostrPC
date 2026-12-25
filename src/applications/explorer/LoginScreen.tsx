@@ -1,6 +1,10 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { nip19 } from "nostr-tools";
 import {
+  Check,
   CheckCircle2,
+  Copy,
+  ExternalLink,
   FileText,
   Folder,
   Ghost,
@@ -9,26 +13,119 @@ import {
   Image as ImageIcon,
   KeyRound,
   LayoutGrid,
+  Link2,
   Lock,
   MessageSquare,
   Monitor,
   Radio,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Users,
 } from "lucide-react";
-import { Nip07Signer } from "../../nostr/signer";
+import {
+  clearSavedNip46Session,
+  createNostrConnectSession,
+  loadSavedNip46Session,
+  Nip07Signer,
+  type NostrConnectSession,
+  type PersistedNip46Session,
+} from "../../nostr/signer";
 import { useNostrPCStore } from "../../state/useNostrPCStore";
 
 type PreviewTab = "drive" | "group" | "notes" | "shadow" | "network";
+type BunkerTab = "nostrconnect" | "bunker";
 
 export function LoginScreen() {
-  const { loginWithNip07, loginWithBunker, loginWithLocalDemo, busyMessage, error } =
-    useNostrPCStore();
+  const {
+    loginWithNip07,
+    loginWithBunker,
+    loginWithNostrConnect,
+    reconnectSavedBunker,
+    loginWithLocalDemo,
+    busyMessage,
+    error,
+  } = useNostrPCStore();
   const hasNip07 = Nip07Signer.isAvailable();
   const [previewTab, setPreviewTab] = useState<PreviewTab>("drive");
   const [bunkerOpen, setBunkerOpen] = useState(false);
+  const [bunkerTab, setBunkerTab] = useState<BunkerTab>("nostrconnect");
   const [bunkerUri, setBunkerUri] = useState("");
+  const [connectSession, setConnectSession] = useState<NostrConnectSession | null>(null);
+  const [copiedConnectUri, setCopiedConnectUri] = useState(false);
+  const [savedBunker, setSavedBunker] = useState<PersistedNip46Session | null>(() =>
+    loadSavedNip46Session(),
+  );
+  const connectAbortRef = useRef<AbortController | null>(null);
+  const autoReconnectTriedRef = useRef(false);
+
+  const stopNostrConnectListener = useCallback(() => {
+    connectAbortRef.current?.abort();
+    connectAbortRef.current = null;
+  }, []);
+
+  const startFreshNostrConnect = useCallback(() => {
+    stopNostrConnectListener();
+    const session = createNostrConnectSession();
+    const controller = new AbortController();
+    connectAbortRef.current = controller;
+    setConnectSession(session);
+    setCopiedConnectUri(false);
+    void loginWithNostrConnect(session, controller.signal);
+  }, [loginWithNostrConnect, stopNostrConnectListener]);
+
+  // If the app was closed/reloaded while using a NIP-46 bunker, attempt a silent
+  // reconnect using the saved client keypair. If the bunker doesn't answer in time,
+  // open the Nostr Connect URL panel so the user can refresh the connection easily.
+  useEffect(() => {
+    if (autoReconnectTriedRef.current) return;
+    autoReconnectTriedRef.current = true;
+    const saved = loadSavedNip46Session();
+    if (!saved) return;
+
+    void reconnectSavedBunker({ silent: true }).then((ok) => {
+      if (!ok) {
+        setSavedBunker(loadSavedNip46Session());
+        setBunkerTab("nostrconnect");
+        setBunkerOpen(true);
+      }
+    });
+  }, [reconnectSavedBunker]);
+
+  // Manage the live nostrconnect:// listener lifecycle when the panel/tab is open.
+  useEffect(() => {
+    if (bunkerOpen && bunkerTab === "nostrconnect") {
+      startFreshNostrConnect();
+      return () => {
+        stopNostrConnectListener();
+      };
+    }
+    stopNostrConnectListener();
+    return undefined;
+  }, [bunkerOpen, bunkerTab, startFreshNostrConnect, stopNostrConnectListener]);
+
+  const handleCopyConnectUri = async () => {
+    if (!connectSession?.uri) return;
+    try {
+      await navigator.clipboard.writeText(connectSession.uri);
+      setCopiedConnectUri(true);
+      setTimeout(() => setCopiedConnectUri(false), 2000);
+    } catch {
+      window.prompt("Copy this nostrconnect:// URL into your signer app:", connectSession.uri);
+    }
+  };
+
+  const savedBunkerLabel = (() => {
+    if (!savedBunker) return "";
+    const pk = savedBunker.userPubkey ?? savedBunker.bunkerPubkey;
+    try {
+      const npub = nip19.npubEncode(pk);
+      return `${npub.slice(0, 14)}…`;
+    } catch {
+      return `${pk.slice(0, 12)}…`;
+    }
+  })();
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-slate-100 flex flex-col">
@@ -94,34 +191,157 @@ export function LoginScreen() {
         </div>
       </header>
 
-      {/* Collapsible NIP-46 Remote Signer (Bunker) Bar */}
+      {/* Collapsible NIP-46 Remote Signer (Nostr Connect & Bunker) Panel */}
       {bunkerOpen && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (bunkerUri.trim()) void loginWithBunker(bunkerUri);
-          }}
-          className="border-b border-emerald-500/30 bg-slate-900/95 px-4 sm:px-6 py-3 flex flex-wrap items-center gap-2.5 text-xs"
-        >
-          <span className="font-semibold text-emerald-300 flex items-center gap-1.5 shrink-0">
-            <ShieldCheck className="h-4 w-4" />
-            NIP-46 Remote Signer (Amber, nsecBunker, Primal):
-          </span>
-          <input
-            type="text"
-            value={bunkerUri}
-            onChange={(e) => setBunkerUri(e.target.value)}
-            placeholder="Paste bunker://<pubkey>?relay=wss://...&secret=... or name@domain.com"
-            className="flex-1 min-w-64 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
-          />
-          <button
-            type="submit"
-            disabled={!bunkerUri.trim() || Boolean(busyMessage)}
-            className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-4 py-1.5 font-semibold text-white cursor-pointer"
-          >
-            {busyMessage ? "Connecting..." : "Connect Bunker"}
-          </button>
-        </form>
+        <section className="border-b border-emerald-500/30 bg-slate-900/95 px-4 sm:px-6 py-3.5 text-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-emerald-300 flex items-center gap-1.5 shrink-0">
+                <ShieldCheck className="h-4 w-4" />
+                NIP-46 Remote Signer:
+              </span>
+              <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setBunkerTab("nostrconnect")}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
+                    bunkerTab === "nostrconnect"
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  Nostr Connect URL
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBunkerTab("bunker")}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
+                    bunkerTab === "bunker"
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Paste bunker://
+                </button>
+              </div>
+            </div>
+
+            {savedBunker && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={Boolean(busyMessage)}
+                  onClick={() => void reconnectSavedBunker()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-40 px-2.5 py-1 text-[11px] font-medium text-emerald-200 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3 w-3 ${busyMessage ? "animate-spin" : ""}`} />
+                  Reconnect Saved ({savedBunkerLabel})
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyMessage)}
+                  onClick={() => {
+                    clearSavedNip46Session();
+                    setSavedBunker(null);
+                  }}
+                  title="Forget saved bunker session"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-2 py-1 text-[11px] text-slate-400 hover:text-rose-300 cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Forget
+                </button>
+              </div>
+            )}
+          </div>
+
+          {bunkerTab === "nostrconnect" && connectSession && (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={connectSession.uri}
+                  onFocus={(e) => e.currentTarget.select()}
+                  aria-label="Nostr Connect URL"
+                  className="flex-1 min-w-64 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-[11px] text-emerald-200 focus:outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopyConnectUri()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 font-semibold text-white cursor-pointer"
+                >
+                  {copiedConnectUri ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" />
+                      Copied!
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      Copy URL
+                    </>
+                  )}
+                </button>
+                <a
+                  href={connectSession.uri}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-1.5 font-medium text-emerald-200 transition"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Open in Signer App
+                </a>
+                <button
+                  type="button"
+                  disabled={Boolean(busyMessage)}
+                  onClick={startFreshNostrConnect}
+                  title="Generate a fresh nostrconnect:// URL and restart listening"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-3 py-1.5 text-slate-200 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Refresh URL
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span className="inline-flex items-center gap-1.5 text-emerald-300/90">
+                  <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                  {busyMessage
+                    ? busyMessage
+                    : `Listening on ${connectSession.relays.length} relays for approval in Amber, Primal, or nsec.app…`}
+                </span>
+                <span>
+                  Paste or open this <code className="text-emerald-300">nostrconnect://</code> URL
+                  in your signer to connect or refresh.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {bunkerTab === "bunker" && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (bunkerUri.trim()) void loginWithBunker(bunkerUri);
+              }}
+              className="flex flex-wrap items-center gap-2.5"
+            >
+              <input
+                type="text"
+                value={bunkerUri}
+                onChange={(e) => setBunkerUri(e.target.value)}
+                placeholder="Paste bunker://<pubkey>?relay=wss://...&secret=... or name@domain.com"
+                className="flex-1 min-w-64 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+              <button
+                type="submit"
+                disabled={!bunkerUri.trim() || Boolean(busyMessage)}
+                className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-4 py-1.5 font-semibold text-white cursor-pointer"
+              >
+                {busyMessage ? "Connecting..." : "Connect Bunker"}
+              </button>
+            </form>
+          )}
+        </section>
       )}
 
       {error && (

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { nip19 } from "nostr-tools";
 import {
   Check,
@@ -16,6 +16,7 @@ import {
   Monitor,
   Radio,
   RefreshCw,
+  ShieldCheck,
   Users,
 } from "lucide-react";
 import type { FileRecord } from "../core/types";
@@ -118,6 +119,9 @@ export function Desktop() {
   const {
     vault,
     authMode,
+    activeView,
+    currentFolderId,
+    selectedFileId,
     allFolders,
     relays,
     nostrNotes,
@@ -128,7 +132,10 @@ export function Desktop() {
     busyMessage,
     setActiveView,
     openFolder,
+    selectFile,
     syncNow,
+    refreshBunkerConnection,
+    showToast,
     logout,
   } = useNostrPCStore();
 
@@ -178,6 +185,85 @@ export function Desktop() {
     }, 15_000);
     return () => clearInterval(timer);
   }, []);
+
+  // Keep a live ref of UI state so the popstate back-button guard never re-registers
+  // or misses rapid back presses on mobile/PWA.
+  const backStateRef = useRef({
+    startOpen,
+    windows,
+    selectedFileId,
+    activeView,
+    currentFolderId,
+    allFolders,
+  });
+  backStateRef.current = {
+    startOpen,
+    windows,
+    selectedFileId,
+    activeView,
+    currentFolderId,
+    allFolders,
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.history === "undefined") return;
+
+    // Push a sentinel state so pressing the hardware/browser Back button stays inside NostrPC.
+    if (!window.history.state?.nostrpcGuard) {
+      window.history.pushState({ nostrpcGuard: true }, "");
+    }
+
+    const handlePopState = () => {
+      // Immediately re-arm the guard so repeated back presses never close out of the web app.
+      window.history.pushState({ nostrpcGuard: true }, "");
+
+      const state = backStateRef.current;
+
+      // 1. Close Start Menu if open
+      if (state.startOpen) {
+        setStartOpen(false);
+        return;
+      }
+
+      // 2. Close the topmost non-explorer window if any is visible
+      const topSecondaryWindow = state.windows
+        .filter((w) => w.id !== "explorer-main" && !w.minimized)
+        .sort((a, b) => b.zIndex - a.zIndex)[0];
+      if (topSecondaryWindow) {
+        setWindows((prev) => prev.filter((w) => w.id !== topSecondaryWindow.id));
+        return;
+      }
+
+      // 3. Deselect currently inspected file
+      if (state.selectedFileId) {
+        void selectFile(null);
+        return;
+      }
+
+      // 4. Navigate up to parent folder if inside a subfolder
+      if (state.activeView === "explorer" && state.currentFolderId) {
+        const currentFolder = state.allFolders.find((f) => f.id === state.currentFolderId);
+        if (currentFolder?.parentId) {
+          void openFolder(currentFolder.parentId);
+          return;
+        }
+      }
+
+      // 5. Return to My Drive if on another explorer section
+      if (state.activeView !== "explorer") {
+        setActiveView("explorer");
+        return;
+      }
+
+      // 6. Already at root home — stay in app and notify
+      showToast("Already at NostrPC home. Use Start → Lock to sign out.");
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, [openFolder, selectFile, setActiveView, showToast]);
 
   const nextZ = () => {
     const z = topZ + 1;
@@ -589,6 +675,22 @@ export function Desktop() {
               </button>
             ))}
           </div>
+          {authMode === "nip46" && (
+            <div className="border-t border-slate-800 pt-2 px-1">
+              <button
+                type="button"
+                disabled={Boolean(busyMessage)}
+                onClick={() => {
+                  setStartOpen(false);
+                  void refreshBunkerConnection();
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-40 px-2.5 py-1.5 text-xs font-medium text-emerald-200 cursor-pointer"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                Refresh Bunker Connection
+              </button>
+            </div>
+          )}
           <div className="border-t border-slate-800 pt-2 flex items-center justify-between px-2 text-xs gap-2">
             <button
               type="button"
@@ -748,7 +850,7 @@ export function Desktop() {
           >
             <span
               className={`h-2 w-2 rounded-full shrink-0 ${
-                authMode === "nip07" ? "bg-emerald-400" : "bg-amber-400"
+                authMode === "nip07" || authMode === "nip46" ? "bg-emerald-400" : "bg-amber-400"
               }`}
             />
             <span>{copiedNpub ? "Copied npub!" : `${myNpub.slice(0, 12)}…`}</span>

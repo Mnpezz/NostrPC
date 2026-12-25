@@ -21,7 +21,15 @@ import {
   type Visibility,
 } from "../core/types";
 import { db } from "../storage/database/db";
-import { LocalKeySigner, Nip07Signer, Nip46Signer, type NostrSigner } from "../nostr/signer";
+import {
+  clearSavedNip46Session,
+  loadSavedNip46Session,
+  LocalKeySigner,
+  Nip07Signer,
+  Nip46Signer,
+  type NostrConnectSession,
+  type NostrSigner,
+} from "../nostr/signer";
 import { createZipArchive, type ZipEntry } from "../core/export/zip";
 import {
   NostrToolsRelayTransport,
@@ -178,8 +186,12 @@ interface NostrPCStore {
   // Auth actions
   loginWithNip07: () => Promise<void>;
   loginWithBunker: (bunkerUri: string) => Promise<void>;
+  loginWithNostrConnect: (session: NostrConnectSession, signal?: AbortSignal) => Promise<void>;
+  reconnectSavedBunker: (options?: { silent?: boolean }) => Promise<boolean>;
+  refreshBunkerConnection: () => Promise<void>;
   loginWithLocalDemo: () => Promise<void>;
   logout: () => void;
+  showToast: (msg: string) => void;
 
   // Navigation & refresh
   setActiveView: (view: ActiveView) => void;
@@ -292,6 +304,47 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
     }, 3500);
   };
 
+  const bootWithSigner = async (
+    mode: "nip07" | "nip46" | "demo",
+    signer: NostrSigner,
+    toastMessage?: string,
+  ) => {
+    const transport = new NostrToolsRelayTransport();
+    const relaySync = new RelaySyncEngine(db, transport);
+    const blossomClient = new BlossomClient();
+    const blossomManager = new BlossomReplicationManager(db, blossomClient);
+    const fs = new NostrPCFS(db, signer, relaySync, blossomManager);
+
+    const vault = await fs.unlockVault({
+      defaultRelays: DEFAULT_RELAYS,
+      defaultBlossomServers: DEFAULT_BLOSSOM_SERVERS,
+    });
+
+    set({
+      fs,
+      signer,
+      transport,
+      relaySync,
+      blossomClient,
+      blossomManager,
+      vault,
+      authMode: mode,
+      currentFolderId: vault.rootFolderId,
+      activeView: "explorer",
+      selectedFileId: null,
+      selectedFileVersions: [],
+    });
+
+    await get().refreshAll();
+    showToast(toastMessage ?? (mode === "nip46" ? "Connected via NIP-46 Bunker" : "Vault unlocked"));
+
+    // Load existing Nostr notes, NIP-65 relays, BUD-03 servers, contacts, shared/group docs & media in background
+    void get().loadNostrNotesAndMedia();
+    void get().loadContacts();
+    void get().loadSharedFiles();
+    void get().loadGroupDocs();
+  };
+
   const bootEngine = async (mode: "nip07" | "nip46" | "demo", bunkerUri?: string) => {
     set({
       busyMessage:
@@ -323,40 +376,7 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         signer = new LocalKeySigner(skBytes);
       }
 
-      const transport = new NostrToolsRelayTransport();
-      const relaySync = new RelaySyncEngine(db, transport);
-      const blossomClient = new BlossomClient();
-      const blossomManager = new BlossomReplicationManager(db, blossomClient);
-      const fs = new NostrPCFS(db, signer, relaySync, blossomManager);
-
-      const vault = await fs.unlockVault({
-        defaultRelays: DEFAULT_RELAYS,
-        defaultBlossomServers: DEFAULT_BLOSSOM_SERVERS,
-      });
-
-      set({
-        fs,
-        signer,
-        transport,
-        relaySync,
-        blossomClient,
-        blossomManager,
-        vault,
-        authMode: mode,
-        currentFolderId: vault.rootFolderId,
-        activeView: "explorer",
-        selectedFileId: null,
-        selectedFileVersions: [],
-      });
-
-      await get().refreshAll();
-      showToast(mode === "nip46" ? "Connected via NIP-46 Bunker" : "Vault unlocked");
-
-      // Load existing Nostr notes, NIP-65 relays, BUD-03 servers, contacts, shared/group docs & media in background
-      void get().loadNostrNotesAndMedia();
-      void get().loadContacts();
-      void get().loadSharedFiles();
-      void get().loadGroupDocs();
+      await bootWithSigner(mode, signer);
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -405,8 +425,81 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
     error: null,
     toast: null,
 
+    showToast,
+
     loginWithNip07: () => bootEngine("nip07"),
     loginWithBunker: (bunkerUri) => bootEngine("nip46", bunkerUri),
+    loginWithNostrConnect: async (session, signal) => {
+      set({ error: null });
+      try {
+        const signer = await Nip46Signer.fromNostrConnect(session, {
+          signal,
+          onAuthUrl: () => {
+            set({ busyMessage: "Approve connection in your NIP-46 signer window..." });
+          },
+        });
+        if (signal?.aborted) {
+          await signer.close();
+          return;
+        }
+        set({ busyMessage: "Unlocking NostrPC vault via Nostr Connect..." });
+        await bootWithSigner("nip46", signer, "Connected via Nostr Connect");
+      } catch (err) {
+        if (signal?.aborted) return;
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+    reconnectSavedBunker: async (options) => {
+      const saved = loadSavedNip46Session();
+      if (!saved) return false;
+      set({
+        busyMessage: "Reconnecting to saved NIP-46 Bunker...",
+        error: null,
+      });
+      try {
+        const signer = await Nip46Signer.reconnectSaved(saved, {
+          timeoutMs: options?.silent ? 12_000 : 25_000,
+          onAuthUrl: () => {
+            set({ busyMessage: "Approve reconnection in your NIP-46 signer..." });
+          },
+        });
+        set({ busyMessage: "Unlocking NostrPC vault via Bunker..." });
+        await bootWithSigner("nip46", signer, "Reconnected to NIP-46 Bunker");
+        return true;
+      } catch (err) {
+        if (!options?.silent) {
+          set({
+            error:
+              err instanceof Error
+                ? `Could not reconnect to saved bunker (${err.message}). Use the Nostr Connect URL to refresh the connection.`
+                : "Could not reconnect to saved bunker. Use the Nostr Connect URL to refresh the connection.",
+          });
+        }
+        return false;
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+    refreshBunkerConnection: async () => {
+      const currentSigner = get().signer;
+      if (!(currentSigner instanceof Nip46Signer)) return;
+      set({ busyMessage: "Refreshing NIP-46 Bunker connection...", error: null });
+      try {
+        await currentSigner.refreshConnection();
+        showToast("NIP-46 Bunker connection refreshed");
+      } catch (err) {
+        set({
+          error:
+            err instanceof Error
+              ? `Bunker refresh failed: ${err.message}`
+              : "Bunker refresh failed",
+        });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
     loginWithLocalDemo: () => bootEngine("demo"),
 
     logout: () => {
@@ -414,6 +507,7 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       if (currentSigner instanceof Nip46Signer) {
         void currentSigner.close();
       }
+      clearSavedNip46Session();
       get().fs?.lockVault();
       get().transport?.close();
       set({
