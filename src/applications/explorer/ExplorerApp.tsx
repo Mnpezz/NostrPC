@@ -15,6 +15,7 @@ import {
   List,
   Lock,
   LogOut,
+  Menu,
   PanelLeft,
   RefreshCw,
   RotateCcw,
@@ -192,7 +193,18 @@ export function ExplorerApp({
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
             title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
-            className="rounded-md p-1.5 text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition cursor-pointer"
+            aria-label={sidebarOpen ? "Hide sidebar menu" : "Open sidebar menu"}
+            className="md:hidden inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 py-1.5 text-xs font-semibold text-indigo-200 transition cursor-pointer shrink-0"
+          >
+            <Menu className="h-4 w-4 text-indigo-300" />
+            <span>Menu</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((v) => !v)}
+            title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+            aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+            className="hidden md:inline-flex items-center justify-center rounded-md border border-slate-800 bg-slate-900/70 p-1.5 text-slate-300 hover:text-slate-100 hover:bg-slate-800 transition cursor-pointer shrink-0"
           >
             <PanelLeft className="h-4 w-4" />
           </button>
