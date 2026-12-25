@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Folder,
   Ghost,
+  Globe,
   HardDrive,
   Image as ImageIcon,
   MessageSquareReply,
@@ -45,7 +46,11 @@ function FolderTreeItem({
         {depth === 0 ? (
           <HardDrive className="h-4 w-4 text-indigo-400 shrink-0" />
         ) : (
-          <Folder className="h-4 w-4 text-amber-400/90 shrink-0" />
+          <Folder
+            className={`h-4 w-4 shrink-0 ${
+              folder.visibility === "public" ? "text-sky-400" : "text-amber-400/90"
+            }`}
+          />
         )}
         <span className="truncate">{folder.name}</span>
       </button>
@@ -65,8 +70,11 @@ export function Sidebar() {
   const {
     vault,
     allFolders,
+    publicFolders,
+    publicFiles,
     activeView,
     setActiveView,
+    trashFolders,
     trashFiles,
     deletions,
     conflicts,
@@ -86,6 +94,8 @@ export function Sidebar() {
   const rootNotesCount = nostrNotes.filter((n) => !n.isReply).length;
   const repliesCount = nostrNotes.filter((n) => n.isReply).length;
   const totalSharedCount = groupDocs.length + sharedFiles.length;
+  const totalPublicDriveCount = publicFolders.length + publicFiles.length;
+  const totalTrashCount = trashFolders.length + trashFiles.length;
 
   return (
     <aside className="w-60 shrink-0 border-r border-slate-800 bg-slate-900/60 flex flex-col justify-between p-3 select-none">
@@ -133,8 +143,31 @@ export function Sidebar() {
             <span>Nostr Library (Public)</span>
             <InfoTip
               title="Nostr Library (Public)"
-              description="Virtual folders populated automatically from your public Nostr posts, replies, reposts, and media across relays and Blossom."
+              description="Your public Blossom Drive files and folders, plus virtual folders populated from your public Nostr posts, replies, reposts, and media."
             />
+          </div>
+
+          <div
+            onClick={() => setActiveView("public_drive")}
+            className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
+              activeView === "public_drive"
+                ? "bg-sky-500/20 text-sky-100 font-medium"
+                : "text-slate-300 hover:bg-slate-800/80"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Globe className="h-4 w-4 text-sky-400" />
+              Public Drive
+              <InfoTip
+                title="Public Drive (Blossom)"
+                description="All public Blossom files and folders that visitors see when they open your Public PC."
+              />
+            </span>
+            {totalPublicDriveCount > 0 && (
+              <span className="text-xs rounded-full bg-sky-500/20 text-sky-300 px-2 py-0.5">
+                {totalPublicDriveCount}
+              </span>
+            )}
           </div>
 
           <button
@@ -239,9 +272,9 @@ export function Sidebar() {
                 description="Soft-deleted files from My Drive. Nothing is deleted from relays or Blossom yet—you can restore them anytime or permanently delete them."
               />
             </span>
-            {trashFiles.length > 0 && (
+            {totalTrashCount > 0 && (
               <span className="text-xs rounded-full bg-slate-800 px-2 py-0.5 text-slate-300">
-                {trashFiles.length}
+                {totalTrashCount}
               </span>
             )}
           </div>

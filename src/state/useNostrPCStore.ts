@@ -104,6 +104,7 @@ import { generateSecretKey } from "nostr-tools";
 
 export type ActiveView =
   | "explorer"
+  | "public_drive"
   | "shared"
   | "notes"
   | "replies"
@@ -155,6 +156,8 @@ interface NostrPCStore {
   allFolders: FolderRecord[];
   folders: FolderRecord[];
   files: FileRecord[];
+  publicFolders: FolderRecord[];
+  publicFiles: FileRecord[];
   trashFolders: FolderRecord[];
   trashFiles: FileRecord[];
   selectedFileId: string | null;
@@ -269,9 +272,20 @@ interface NostrPCStore {
   exportDriveAsZip: () => Promise<void>;
 
   // Filesystem mutations
-  createFolder: (name: string, visibility: Visibility) => Promise<void>;
+  createFolder: (name: string, visibility: Visibility, parentFolderId?: string) => Promise<void>;
   renameFolder: (folderId: string, newName: string) => Promise<void>;
-  uploadFile: (file: File, visibility: Visibility, tags: string[]) => Promise<void>;
+  uploadFile: (
+    file: File,
+    visibility: Visibility,
+    tags: string[],
+    parentFolderId?: string,
+  ) => Promise<void>;
+  uploadFiles: (
+    files: File[],
+    visibility: Visibility,
+    tags: string[],
+    parentFolderId?: string,
+  ) => Promise<void>;
   uploadNewVersion: (fileId: string, file: File) => Promise<void>;
   downloadFile: (file: FileRecord, versionId?: string) => Promise<void>;
   renameFile: (fileId: string, newName: string) => Promise<void>;
@@ -283,6 +297,9 @@ interface NostrPCStore {
   trashFile: (fileId: string) => Promise<void>;
   restoreFromTrash: (fileId: string) => Promise<void>;
   permanentlyDeleteFile: (fileId: string, mode: "all" | "metadata_only") => Promise<void>;
+  trashFolder: (folderId: string) => Promise<void>;
+  restoreFolderFromTrash: (folderId: string) => Promise<void>;
+  permanentlyDeleteFolder: (folderId: string) => Promise<void>;
   monitorDeletion: (opId: string) => Promise<void>;
   retryDeletion: (opId: string) => Promise<void>;
   archiveDeletion: (opId: string) => Promise<void>;
@@ -400,6 +417,8 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
     allFolders: [],
     folders: [],
     files: [],
+    publicFolders: [],
+    publicFiles: [],
     trashFolders: [],
     trashFiles: [],
     selectedFileId: null,
@@ -523,6 +542,8 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         allFolders: [],
         folders: [],
         files: [],
+        publicFolders: [],
+        publicFiles: [],
         trashFolders: [],
         trashFiles: [],
         selectedFileId: null,
@@ -568,10 +589,11 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       if (!fs || !vault) return;
 
       const folderToLoad = currentFolderId ?? vault.rootFolderId;
-      const [allFolders, listing, trash, relays, blossomServers, deletions, conflicts] =
+      const [allFolders, listing, publicItems, trash, relays, blossomServers, deletions, conflicts] =
         await Promise.all([
           fs.getAllFolders(),
           fs.listFolder(folderToLoad),
+          fs.listPublicItems(),
           fs.listTrash(),
           fs.getRelayStatuses(),
           fs.getBlossomStatuses(),
@@ -582,7 +604,9 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       let selectedFileVersions: VersionRecord[] = [];
       let nextSelectedFileId = selectedFileId;
       if (selectedFileId) {
-        const stillExists = listing.files.some((f) => f.id === selectedFileId);
+        const stillExists =
+          listing.files.some((f) => f.id === selectedFileId) ||
+          publicItems.files.some((f) => f.id === selectedFileId);
         if (stillExists) {
           selectedFileVersions = await fs.getVersions(selectedFileId);
         } else {
@@ -595,6 +619,8 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         allFolders,
         folders: listing.folders,
         files: listing.files,
+        publicFolders: publicItems.folders,
+        publicFiles: publicItems.files,
         trashFolders: trash.folders,
         trashFiles: trash.files,
         relays,
@@ -624,12 +650,13 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       }
     },
 
-    createFolder: async (name, visibility) => {
-      const { fs, currentFolderId } = get();
-      if (!fs || !currentFolderId) return;
+    createFolder: async (name, visibility, parentFolderId) => {
+      const { fs, currentFolderId, vault } = get();
+      const targetParentId = parentFolderId ?? currentFolderId ?? vault?.rootFolderId;
+      if (!fs || !targetParentId) return;
       set({ busyMessage: `Creating folder "${name}"...`, error: null });
       try {
-        await fs.createFolder(currentFolderId, name, visibility);
+        await fs.createFolder(targetParentId, name, visibility);
         await get().refreshAll();
         showToast(`Created folder "${name}"`);
       } catch (err) {
@@ -654,9 +681,10 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       }
     },
 
-    uploadFile: async (file, visibility, tags) => {
-      const { fs, currentFolderId } = get();
-      if (!fs || !currentFolderId) return;
+    uploadFile: async (file, visibility, tags, parentFolderId) => {
+      const { fs, currentFolderId, vault } = get();
+      const targetParentId = parentFolderId ?? currentFolderId ?? vault?.rootFolderId;
+      if (!fs || !targetParentId) return;
       set({
         busyMessage:
           visibility === "public"
@@ -667,7 +695,7 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const handle = await fs.createFile(
-          currentFolderId,
+          targetParentId,
           {
             name: file.name,
             bytes,
@@ -682,6 +710,66 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         showToast(`Uploaded "${file.name}" (${visibility})`);
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    uploadFiles: async (filesToUpload, visibility, tags, parentFolderId) => {
+      if (filesToUpload.length === 0) return;
+      if (filesToUpload.length === 1) {
+        await get().uploadFile(filesToUpload[0], visibility, tags, parentFolderId);
+        return;
+      }
+      const { fs, currentFolderId, vault } = get();
+      const targetParentId = parentFolderId ?? currentFolderId ?? vault?.rootFolderId;
+      if (!fs || !targetParentId) return;
+
+      let uploadedCount = 0;
+      let lastFileId: string | null = null;
+      const errors: string[] = [];
+
+      try {
+        for (let i = 0; i < filesToUpload.length; i++) {
+          const file = filesToUpload[i];
+          set({
+            busyMessage:
+              visibility === "public"
+                ? `Uploading ${i + 1}/${filesToUpload.length}: ${file.name}…`
+                : `Encrypting & uploading ${i + 1}/${filesToUpload.length}: ${file.name}…`,
+            error: null,
+          });
+          try {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const handle = await fs.createFile(
+              targetParentId,
+              {
+                name: file.name,
+                bytes,
+                mimeType: file.type || "application/octet-stream",
+              },
+              { visibility, tags },
+            );
+            uploadedCount++;
+            if (handle.result) {
+              lastFileId = handle.result.id;
+            }
+          } catch (err) {
+            errors.push(`${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+
+        await get().refreshAll();
+        if (lastFileId) {
+          await get().selectFile(lastFileId);
+        }
+        if (errors.length > 0) {
+          set({
+            error: `Uploaded ${uploadedCount}/${filesToUpload.length} files. Failed: ${errors.join("; ")}`,
+          });
+        } else {
+          showToast(`Uploaded ${uploadedCount} files (${visibility})`);
+        }
       } finally {
         set({ busyMessage: null });
       }
@@ -836,6 +924,55 @@ export const useNostrPCStore = create<NostrPCStore>((set, get) => {
         await get().refreshAll();
         set({ activeView: "shadow" });
         showToast("Deletion queued in Shadow Files");
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    trashFolder: async (folderId) => {
+      const { fs, currentFolderId, allFolders, vault } = get();
+      if (!fs || !vault) return;
+      set({ busyMessage: "Moving folder to Trash...", error: null });
+      try {
+        const target = allFolders.find((f) => f.id === folderId);
+        await fs.trashFolder(folderId);
+        if (currentFolderId === folderId) {
+          set({ currentFolderId: target?.parentId ?? vault.rootFolderId });
+        }
+        await get().refreshAll();
+        showToast(`Moved "${target?.name ?? "folder"}" to Trash`);
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    restoreFolderFromTrash: async (folderId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Restoring folder...", error: null });
+      try {
+        await fs.restoreFolderFromTrash(folderId);
+        await get().refreshAll();
+        showToast("Folder restored from Trash");
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ busyMessage: null });
+      }
+    },
+
+    permanentlyDeleteFolder: async (folderId) => {
+      const { fs } = get();
+      if (!fs) return;
+      set({ busyMessage: "Permanently deleting folder...", error: null });
+      try {
+        await fs.permanentlyDeleteFolder(folderId);
+        await get().refreshAll();
+        showToast("Folder permanently deleted");
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) });
       } finally {

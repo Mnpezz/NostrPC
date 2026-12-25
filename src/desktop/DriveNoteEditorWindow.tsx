@@ -15,12 +15,15 @@ export function DriveNoteEditorWindow({
   parentFolderId,
   onClose,
 }: DriveNoteEditorWindowProps) {
-  const { fs, refreshAll, selectFile, publishNostrNote } = useNostrPCStore();
+  const { fs, allFolders, refreshAll, selectFile, publishNostrNote } = useNostrPCStore();
+  const parentFolder = allFolders.find((f) => f.id === parentFolderId);
+  const defaultVisibility: Visibility =
+    file?.visibility ?? (parentFolder?.visibility === "public" ? "public" : "private");
 
   const [filename, setFilename] = useState(
     file?.name ?? `note-${new Date().toISOString().slice(0, 10)}.md`,
   );
-  const [visibility, setVisibility] = useState<Visibility>(file?.visibility ?? "private");
+  const [visibility, setVisibility] = useState<Visibility>(defaultVisibility);
   const [content, setContent] = useState("");
   const [loading, setLoading] = useState(Boolean(file));
   const [saving, setSaving] = useState(false);

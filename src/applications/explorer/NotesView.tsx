@@ -25,6 +25,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
+function displayNoteName(filename: string): string {
+  return filename.replace(/^\d{4}-\d{2}-\d{2}_/, "");
+}
+
 function summarizeRelayDeletion(op: DeletionOperation): string {
   const entries = Object.values(op.relayStatus);
   if (entries.length === 0) return "Pending";
@@ -257,12 +261,12 @@ export function NotesView({ mode = "notes", onOpenNote }: NotesViewProps) {
                     isShadow ? "text-slate-400 line-through" : "text-slate-200"
                   }`}
                 >
-                  {entry.filename}
+                  {displayNoteName(entry.filename)}
                 </span>
                 <span className="mt-1 text-[10px] text-slate-500">
                   {isShadow && entry.shadowOp
                     ? `Deleting · ${summarizeRelayDeletion(entry.shadowOp)}`
-                    : `${formatBytes(entry.size)}`}
+                    : `${new Date(entry.createdAt).toLocaleDateString()} · ${formatBytes(entry.size)}`}
                 </span>
               </button>
             );
@@ -270,16 +274,18 @@ export function NotesView({ mode = "notes", onOpenNote }: NotesViewProps) {
         </div>
       ) : (
         <div className="rounded-xl border border-slate-800 overflow-hidden bg-slate-900/40 divide-y divide-slate-800/60">
-          <div className="grid grid-cols-12 gap-2 px-4 py-2.5 bg-slate-900/80 text-[11px] uppercase tracking-wider text-slate-500 font-medium">
-            <div className="col-span-4">File Name</div>
-            <div className="col-span-4">Preview / Status</div>
+          <div className="hidden sm:grid sm:grid-cols-12 gap-2 px-4 py-2.5 bg-slate-900/80 text-[11px] uppercase tracking-wider text-slate-500 font-medium">
+            <div className="col-span-4">Note</div>
+            <div className="col-span-5">Preview / Status</div>
             <div className="col-span-2">Date</div>
-            <div className="col-span-2 text-right">Action</div>
+            <div className="col-span-1 text-right">Action</div>
           </div>
 
           {filtered.map((entry) => {
             const isShadow = Boolean(entry.shadowOp);
             const isExpanded = Boolean(expandedShadows[entry.id]);
+            const cleanName = displayNoteName(entry.filename);
+            const formattedDate = new Date(entry.createdAt).toLocaleDateString();
 
             return (
               <div
@@ -294,34 +300,57 @@ export function NotesView({ mode = "notes", onOpenNote }: NotesViewProps) {
                       onOpenNote?.(entry.note);
                     }
                   }}
-                  className={`grid grid-cols-12 gap-2 items-center px-4 py-2.5 text-sm cursor-pointer ${
+                  className={`flex flex-col gap-1 sm:grid sm:grid-cols-12 sm:gap-2 sm:items-center px-3.5 sm:px-4 py-2.5 text-sm cursor-pointer ${
                     isShadow ? "opacity-65 hover:opacity-90" : ""
                   }`}
                 >
-                  <div className="col-span-4 flex items-center gap-2 min-w-0">
-                    {isShadow ? (
-                      <>
-                        {isExpanded ? (
-                          <ChevronDown className="h-3.5 w-3.5 text-purple-400 shrink-0" />
-                        ) : (
-                          <ChevronRight className="h-3.5 w-3.5 text-purple-400 shrink-0" />
-                        )}
-                        <Ghost className="h-4 w-4 text-purple-400 shrink-0" />
-                        <span className="truncate text-slate-400 line-through">
-                          {entry.filename}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <FileText className="h-4 w-4 text-indigo-400 shrink-0" />
-                        <span className="truncate font-medium text-slate-200">
-                          {entry.filename}
-                        </span>
-                      </>
-                    )}
+                  {/* Top row on mobile / Col 1 on desktop: Icon + Clean Name (+ Date & Action on mobile) */}
+                  <div className="sm:col-span-4 flex items-center justify-between gap-2 min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {isShadow ? (
+                        <>
+                          {isExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5 text-purple-400 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 text-purple-400 shrink-0" />
+                          )}
+                          <Ghost className="h-4 w-4 text-purple-400 shrink-0" />
+                          <span className="truncate text-slate-400 line-through">
+                            {cleanName}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <FileText className="h-4 w-4 text-indigo-400 shrink-0" />
+                          <span className="truncate font-medium text-slate-200">
+                            {cleanName}
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex sm:hidden items-center gap-1.5 shrink-0">
+                      <span className="text-[11px] text-slate-400 whitespace-nowrap">
+                        {formattedDate}
+                      </span>
+                      {!isShadow && entry.note && (
+                        <button
+                          type="button"
+                          title="Delete note (send NIP-09 & mark as Shadow File)"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void deleteNostrNote(entry.note!);
+                          }}
+                          className="rounded p-1 text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="col-span-4 min-w-0">
+                  {/* Preview / Status */}
+                  <div className="sm:col-span-5 min-w-0 pl-6 sm:pl-0">
                     {isShadow && entry.shadowOp ? (
                       <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/30 bg-purple-500/15 px-2 py-0.5 text-[11px] text-purple-200">
                         Marked for deletion · {summarizeRelayDeletion(entry.shadowOp)}
@@ -333,11 +362,17 @@ export function NotesView({ mode = "notes", onOpenNote }: NotesViewProps) {
                     )}
                   </div>
 
-                  <div className="col-span-2 text-xs text-slate-400 whitespace-nowrap">
-                    {new Date(entry.createdAt).toLocaleDateString()}
+                  {/* Desktop Date */}
+                  <div className="hidden sm:block sm:col-span-2 text-xs text-slate-400 whitespace-nowrap">
+                    {formattedDate}
                   </div>
 
-                  <div className="col-span-2 flex items-center justify-end gap-1">
+                  {/* Desktop Action (and mobile shadow Relay Status toggle) */}
+                  <div
+                    className={`${
+                      isShadow ? "flex pl-6 sm:pl-0" : "hidden sm:flex"
+                    } sm:col-span-1 items-center sm:justify-end gap-1`}
+                  >
                     {isShadow && entry.shadowOp ? (
                       <button
                         type="button"

@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  ChevronRight,
   Download,
   FileText,
   Folder,
@@ -13,7 +14,7 @@ import {
   getProfileLabel,
   type PublicPCData,
 } from "../nostr/social/contacts";
-import type { FilePayload } from "../core/types";
+import type { FilePayload, FolderPayload } from "../core/types";
 import type { NostrMediaItem } from "../nostr/social/feed";
 import { useNostrPCStore } from "../state/useNostrPCStore";
 
@@ -29,6 +30,7 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
   const [data, setData] = useState<PublicPCData | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<"drive" | "notes" | "media">("drive");
+  const [currentPublicFolderId, setCurrentPublicFolderId] = useState<string | null>(null);
   const [readingNoteId, setReadingNoteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -55,9 +57,44 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
   };
 
   useEffect(() => {
+    setCurrentPublicFolderId(null);
+    setReadingNoteId(null);
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetPubkey]);
+
+  const { folderBreadcrumbs, visibleFolders, visibleFiles } = useMemo(() => {
+    const folders = data?.folders ?? [];
+    const files = data?.files ?? [];
+    const folderById = new Map(folders.map((f) => [f.id, f]));
+
+    const chain: FolderPayload[] = [];
+    let cursor = currentPublicFolderId;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const node = folderById.get(cursor);
+      if (!node) break;
+      chain.unshift(node);
+      cursor = node.parentId && folderById.has(node.parentId) ? node.parentId : null;
+    }
+
+    if (currentPublicFolderId && folderById.has(currentPublicFolderId)) {
+      return {
+        folderBreadcrumbs: chain,
+        visibleFolders: folders.filter((f) => f.parentId === currentPublicFolderId),
+        visibleFiles: files.filter((f) => f.parentId === currentPublicFolderId),
+      };
+    }
+
+    // Root of Public Drive: show top-level public folders + any public files whose parent
+    // is either root or a private (unlisted) folder so no public file is ever hidden.
+    return {
+      folderBreadcrumbs: [] as FolderPayload[],
+      visibleFolders: folders.filter((f) => !f.parentId || !folderById.has(f.parentId)),
+      visibleFiles: files.filter((f) => !f.parentId || !folderById.has(f.parentId)),
+    };
+  }, [data, currentPublicFolderId]);
 
   const handleDownloadPublicFile = async (file: FilePayload) => {
     if (!data || !blossomManager) return;
@@ -191,34 +228,71 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
             </div>
           ) : (
             <div className="space-y-2">
-              {data?.folders.map((folder) => (
-                <div
-                  key={folder.id}
-                  className="rounded-lg border border-slate-800 bg-slate-900/50 px-3.5 py-2.5 flex items-center gap-2.5 text-sm"
-                >
-                  <Folder className="h-4 w-4 text-amber-400 shrink-0" />
-                  <span className="font-medium text-slate-200">{folder.name}</span>
-                </div>
-              ))}
-              {data?.files.map((file) => (
-                <div
-                  key={file.id}
-                  className="rounded-lg border border-slate-800 bg-slate-900/50 px-3.5 py-2.5 flex items-center justify-between gap-3 text-sm"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <FileText className="h-4 w-4 text-indigo-400 shrink-0" />
-                    <span className="truncate text-slate-200">{file.name}</span>
-                  </div>
+              {folderBreadcrumbs.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 pb-1 text-xs text-slate-400">
                   <button
                     type="button"
-                    onClick={() => void handleDownloadPublicFile(file)}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs text-slate-200 cursor-pointer shrink-0"
+                    onClick={() => setCurrentPublicFolderId(null)}
+                    className="hover:text-indigo-300 cursor-pointer"
                   >
-                    <Download className="h-3.5 w-3.5" />
-                    Download
+                    Public Drive
                   </button>
+                  {folderBreadcrumbs.map((crumb) => (
+                    <span key={crumb.id} className="inline-flex items-center gap-1">
+                      <ChevronRight className="h-3.5 w-3.5 text-slate-600" />
+                      <button
+                        type="button"
+                        onClick={() => setCurrentPublicFolderId(crumb.id)}
+                        className="hover:text-indigo-300 text-slate-200 font-medium cursor-pointer"
+                      >
+                        {crumb.name}
+                      </button>
+                    </span>
+                  ))}
                 </div>
-              ))}
+              )}
+
+              {visibleFolders.length === 0 && visibleFiles.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center text-xs text-slate-400">
+                  This public folder is empty.
+                </div>
+              ) : (
+                <>
+                  {visibleFolders.map((folder) => (
+                    <button
+                      key={folder.id}
+                      type="button"
+                      onClick={() => setCurrentPublicFolderId(folder.id)}
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900/50 hover:bg-slate-800/70 px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left text-sm cursor-pointer transition"
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Folder className="h-4 w-4 text-sky-400 shrink-0" />
+                        <span className="font-medium text-slate-200 truncate">{folder.name}</span>
+                      </span>
+                      <ChevronRight className="h-4 w-4 text-slate-500 shrink-0" />
+                    </button>
+                  ))}
+                  {visibleFiles.map((file) => (
+                    <div
+                      key={file.id}
+                      className="rounded-lg border border-slate-800 bg-slate-900/50 px-3.5 py-2.5 flex items-center justify-between gap-3 text-sm"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <FileText className="h-4 w-4 text-indigo-400 shrink-0" />
+                        <span className="truncate text-slate-200">{file.name}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadPublicFile(file)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs text-slate-200 cursor-pointer shrink-0"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Download
+                      </button>
+                    </div>
+                  ))}
+                </>
+              )}
             </div>
           )
         ) : tab === "notes" ? (
@@ -247,18 +321,26 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
                   key={n.id}
                   type="button"
                   onClick={() => setReadingNoteId(n.id)}
-                  className="w-full rounded-lg border border-slate-800/80 bg-slate-900/50 hover:bg-slate-800/70 px-3.5 py-2.5 flex items-center justify-between gap-3 text-left text-xs cursor-pointer"
+                  className="w-full rounded-lg border border-slate-800/80 bg-slate-900/50 hover:bg-slate-800/70 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-3 text-left text-xs cursor-pointer"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FileText className="h-4 w-4 text-sky-400 shrink-0" />
-                    <span className="font-medium text-slate-200 truncate max-w-52">
-                      {n.filename}
-                    </span>
-                    <span className="text-slate-400 truncate">
-                      {n.content.replace(/\s+/g, " ").slice(0, 80)}
+                  <div className="flex items-center justify-between gap-2 min-w-0 sm:flex-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileText className="h-4 w-4 text-sky-400 shrink-0" />
+                      <span className="font-medium text-slate-200 truncate sm:max-w-52">
+                        {n.filename.replace(/^\d{4}-\d{2}-\d{2}_/, "")}
+                      </span>
+                      <span className="hidden sm:inline text-slate-400 truncate">
+                        {n.content.replace(/\s+/g, " ").slice(0, 80)}
+                      </span>
+                    </div>
+                    <span className="sm:hidden text-[11px] text-slate-500 shrink-0">
+                      {new Date(n.createdAt).toLocaleDateString()}
                     </span>
                   </div>
-                  <span className="text-slate-500 shrink-0">
+                  <span className="sm:hidden pl-6 text-slate-400 truncate">
+                    {n.content.replace(/\s+/g, " ").slice(0, 80)}
+                  </span>
+                  <span className="hidden sm:inline text-slate-500 shrink-0">
                     {new Date(n.createdAt).toLocaleDateString()}
                   </span>
                 </button>

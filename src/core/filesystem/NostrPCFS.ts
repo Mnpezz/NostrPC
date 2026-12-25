@@ -1,6 +1,7 @@
 import type { VerifiedEvent } from "nostr-tools";
 import {
   fileDTag,
+  folderDTag,
   NOSTRPC_EVENT_KIND,
   VAULT_D_TAG,
   versionDTag,
@@ -237,6 +238,22 @@ export class NostrPCFS {
     return {
       folders: folders.filter((f) => f.status === "trashed"),
       files: files.filter((f) => f.status === "trashed"),
+    };
+  }
+
+  async listPublicItems(): Promise<{ folders: FolderRecord[]; files: FileRecord[] }> {
+    const { pubkey } = this.requireVault();
+    const [folders, files] = await Promise.all([
+      this.db.folders.where("pubkey").equals(pubkey).toArray(),
+      this.db.files.where("pubkey").equals(pubkey).toArray(),
+    ]);
+    return {
+      folders: folders
+        .filter((f) => f.status === "active" && f.visibility === "public")
+        .sort((a, b) => a.name.localeCompare(b.name)),
+      files: files
+        .filter((f) => f.status === "active" && f.visibility === "public")
+        .sort((a, b) => a.name.localeCompare(b.name)),
     };
   }
 
@@ -719,6 +736,143 @@ export class NostrPCFS {
       status: "active",
       trashedAt: undefined,
     }));
+  }
+
+  async trashFolder(folderId: string): Promise<OperationHandle<FolderRecord>> {
+    const vault = this.requireVault();
+    if (folderId === vault.rootFolderId) {
+      throw new Error("Cannot delete the root folder");
+    }
+
+    const existing = await this.db.folders.get(folderId);
+    if (!existing || existing.pubkey !== vault.pubkey) {
+      throw new Error(`Folder not found: ${folderId}`);
+    }
+
+    // Recursively trash active child folders and active files inside this folder
+    const [childFolders, childFiles] = await Promise.all([
+      this.db.folders.where("parentId").equals(folderId).toArray(),
+      this.db.files.where("parentId").equals(folderId).toArray(),
+    ]);
+
+    for (const child of childFolders) {
+      if (child.pubkey === vault.pubkey && child.status === "active") {
+        await this.trashFolder(child.id);
+      }
+    }
+    for (const file of childFiles) {
+      if (file.pubkey === vault.pubkey && file.status === "active") {
+        await this.trashFile(file.id);
+      }
+    }
+
+    const now = Date.now();
+    const payload: FolderPayload = {
+      type: "folder",
+      id: existing.id,
+      name: existing.name,
+      parentId: existing.parentId,
+      visibility: existing.visibility,
+      status: "trashed",
+      revision: existing.revision + 1,
+      parentEventId: existing.eventId,
+      createdAt: existing.createdAt,
+      updatedAt: now,
+      trashedAt: now,
+    };
+
+    const event = await signFolderEvent(this.signer, vault.fmk, payload);
+    const updated: FolderRecord = { ...payload, pubkey: vault.pubkey, eventId: event.id };
+    await this.db.folders.put(updated);
+
+    const syncHandle = await this.relaySync.enqueueAndPublish(vault.pubkey, event);
+    return { opId: syncHandle.opId, status: syncHandle.status, result: updated };
+  }
+
+  async restoreFolderFromTrash(folderId: string): Promise<OperationHandle<FolderRecord>> {
+    const vault = this.requireVault();
+    const existing = await this.db.folders.get(folderId);
+    if (!existing || existing.pubkey !== vault.pubkey) {
+      throw new Error(`Folder not found: ${folderId}`);
+    }
+
+    // If parent folder was deleted or is trashed, restore safely into root
+    let targetParentId = existing.parentId ?? vault.rootFolderId;
+    if (targetParentId) {
+      const parent = await this.db.folders.get(targetParentId);
+      if (!parent || parent.status !== "active") {
+        targetParentId = vault.rootFolderId;
+      }
+    }
+
+    const payload: FolderPayload = {
+      type: "folder",
+      id: existing.id,
+      name: existing.name,
+      parentId: targetParentId,
+      visibility: existing.visibility,
+      status: "active",
+      revision: existing.revision + 1,
+      parentEventId: existing.eventId,
+      createdAt: existing.createdAt,
+      updatedAt: Date.now(),
+      trashedAt: undefined,
+    };
+
+    const event = await signFolderEvent(this.signer, vault.fmk, payload);
+    const updated: FolderRecord = { ...payload, pubkey: vault.pubkey, eventId: event.id };
+    await this.db.folders.put(updated);
+
+    const syncHandle = await this.relaySync.enqueueAndPublish(vault.pubkey, event);
+    return { opId: syncHandle.opId, status: syncHandle.status, result: updated };
+  }
+
+  async permanentlyDeleteFolder(folderId: string): Promise<void> {
+    const vault = this.requireVault();
+    if (folderId === vault.rootFolderId) {
+      throw new Error("Cannot delete the root folder");
+    }
+
+    const existing = await this.db.folders.get(folderId);
+    if (!existing || existing.pubkey !== vault.pubkey) {
+      throw new Error(`Folder not found: ${folderId}`);
+    }
+
+    // Permanently delete child folders and child files first
+    const [childFolders, childFiles] = await Promise.all([
+      this.db.folders.where("parentId").equals(folderId).toArray(),
+      this.db.files.where("parentId").equals(folderId).toArray(),
+    ]);
+
+    for (const child of childFolders) {
+      if (child.pubkey === vault.pubkey) {
+        await this.permanentlyDeleteFolder(child.id);
+      }
+    }
+    for (const file of childFiles) {
+      if (file.pubkey === vault.pubkey) {
+        await this.permanentlyDeleteFile(file.id, "all");
+      }
+    }
+
+    await this.db.folders.delete(folderId);
+
+    // Broadcast NIP-09 Kind 5 deletion for this folder's metadata event
+    const targetEventIds = existing.eventId ? [existing.eventId] : [];
+    const targetCoordinates = [
+      `${NOSTRPC_EVENT_KIND}:${vault.pubkey}:${folderDTag(existing.id)}`,
+    ];
+    try {
+      const deletionEvent = await signDeletionEvent(
+        this.signer,
+        targetEventIds,
+        targetCoordinates,
+        `NostrPC folder deletion: ${existing.name}`,
+      );
+      await this.relaySync.enqueueAndPublish(vault.pubkey, deletionEvent);
+    } catch {
+      // Local deletion already completed; relay deletion best-effort
+    }
   }
 
   async permanentlyDeleteFile(

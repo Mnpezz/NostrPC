@@ -26,6 +26,7 @@ function formatBytes(bytes: number): string {
 import type { GroupDocItem } from "../../core/sharing/groupDocs";
 import type { SharedFileItem } from "../../core/sharing/sharing";
 import { getProfileLabel } from "../../nostr/social/contacts";
+import { DriveInspectorMediaPreview } from "./DriveMediaPreview";
 
 export function FileInspector({
   file,
@@ -127,6 +128,9 @@ export function FileInspector({
           <X className="h-4 w-4" />
         </button>
       </div>
+
+      {/* Inline Photo / Video / Audio Preview */}
+      <DriveInspectorMediaPreview file={file} />
 
       {/* Primary actions */}
       <div className="p-4 border-b border-slate-800 space-y-2">

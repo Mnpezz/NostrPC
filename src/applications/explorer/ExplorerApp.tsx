@@ -11,6 +11,8 @@ import {
   Folder,
   FolderPlus,
   Globe,
+  LayoutGrid,
+  List,
   Lock,
   LogOut,
   PanelLeft,
@@ -25,6 +27,7 @@ import { useNostrPCStore } from "../../state/useNostrPCStore";
 import { Sidebar } from "./Sidebar";
 import { FileInspector } from "./FileInspector";
 import { UploadModal } from "./UploadModal";
+import { DriveMediaThumbnail } from "./DriveMediaPreview";
 import type { NostrMediaItem, NostrNoteItem } from "../../nostr/social/feed";
 import type { GroupDocItem } from "../../core/sharing/groupDocs";
 import type { SharedFileItem } from "../../core/sharing/sharing";
@@ -68,6 +71,9 @@ export function ExplorerApp({
     allFolders,
     folders,
     files,
+    publicFolders,
+    publicFiles,
+    trashFolders,
     trashFiles,
     selectedFileId,
     conflicts,
@@ -79,11 +85,14 @@ export function ExplorerApp({
     selectFile,
     syncNow,
     createFolder,
-    uploadFile,
+    uploadFiles,
     duplicateFile,
     exportDriveAsZip,
     restoreFromTrash,
     permanentlyDeleteFile,
+    trashFolder,
+    restoreFolderFromTrash,
+    permanentlyDeleteFolder,
     resolveConflict,
     clearMessages,
   } = useNostrPCStore();
@@ -92,11 +101,54 @@ export function ExplorerApp({
     () => typeof window === "undefined" || window.innerWidth >= 768,
   );
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
-  const [droppedFile, setDroppedFile] = useState<File | null>(null);
+  const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
+  const [newFolderVisibility, setNewFolderVisibility] = useState<"private" | "public">("private");
+  const [publicTargetFolderId, setPublicTargetFolderId] = useState<string>("");
+  const [driveViewMode, setDriveViewMode] = useState<"list" | "grid">("list");
+  const [confirmFolderAction, setConfirmFolderAction] = useState<{
+    mode: "trash" | "permanent";
+    folder: FolderRecord;
+  } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [copiedNpub, setCopiedNpub] = useState(false);
+
+  const currentFolder = useMemo(
+    () => allFolders.find((f) => f.id === currentFolderId) ?? null,
+    [allFolders, currentFolderId],
+  );
+
+  const { folderPathMap, folderPathOptions } = useMemo(() => {
+    const byId = new Map(allFolders.map((f) => [f.id, f]));
+    const pathMap = new Map<string, string>();
+    for (const f of allFolders) {
+      const parts: string[] = [];
+      let cursor: FolderRecord | undefined = f;
+      const seen = new Set<string>();
+      while (cursor && !seen.has(cursor.id)) {
+        seen.add(cursor.id);
+        parts.unshift(cursor.name);
+        cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+      }
+      pathMap.set(f.id, parts.join(" / "));
+    }
+    const options = allFolders
+      .map((f) => ({
+        id: f.id,
+        label:
+          f.visibility === "public"
+            ? `${pathMap.get(f.id) ?? f.name} (Public)`
+            : (pathMap.get(f.id) ?? f.name),
+        isRoot: f.id === vault?.rootFolderId,
+      }))
+      .sort((a, b) => {
+        if (a.isRoot !== b.isRoot) return a.isRoot ? -1 : 1;
+        return a.label.localeCompare(b.label);
+      })
+      .map(({ id, label }) => ({ id, label }));
+    return { folderPathMap: pathMap, folderPathOptions: options };
+  }, [allFolders, vault?.rootFolderId]);
 
   const myNpub = useMemo(() => {
     if (!vault?.pubkey) return "";
@@ -122,7 +174,10 @@ export function ExplorerApp({
     return chain;
   }, [allFolders, currentFolderId]);
 
-  const selectedFile = files.find((f) => f.id === selectedFileId) ?? null;
+  const selectedFile =
+    files.find((f) => f.id === selectedFileId) ??
+    publicFiles.find((f) => f.id === selectedFileId) ??
+    null;
 
   return (
     <div
@@ -170,20 +225,77 @@ export function ExplorerApp({
             </nav>
           ) : (
             <span className="text-sm font-medium capitalize text-slate-300">
-              {activeView === "shadow"
-                ? "Shadow Files"
-                : activeView === "network"
-                  ? "Relays & Blossom"
-                  : activeView === "notes"
-                    ? "Nostr Notes"
-                    : activeView === "media"
-                      ? "Media Gallery"
-                      : activeView}
+              {activeView === "public_drive"
+                ? "Public Drive"
+                : activeView === "shadow"
+                  ? "Shadow Files"
+                  : activeView === "network"
+                    ? "Relays & Blossom"
+                    : activeView === "notes"
+                      ? "Nostr Notes"
+                      : activeView === "media"
+                        ? "Media Gallery"
+                        : activeView}
             </span>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          {(activeView === "explorer" || activeView === "public_drive") && (
+            <div className="inline-flex rounded-lg border border-slate-700/80 bg-slate-950 p-0.5">
+              <button
+                type="button"
+                onClick={() => setDriveViewMode("list")}
+                title="List view"
+                className={`rounded-md p-1.5 cursor-pointer ${
+                  driveViewMode === "list"
+                    ? "bg-slate-800 text-slate-100"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <List className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setDriveViewMode("grid")}
+                title="Photo / Grid view"
+                className={`rounded-md p-1.5 cursor-pointer ${
+                  driveViewMode === "grid"
+                    ? "bg-slate-800 text-slate-100"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+          {activeView === "public_drive" && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewFolderVisibility("public");
+                  setPublicTargetFolderId(vault?.rootFolderId ?? "");
+                  setCreatingFolder(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 px-3 py-1.5 text-xs font-medium text-sky-200 cursor-pointer"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                New Public Folder
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDroppedFiles([]);
+                  setUploadModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Upload Files
+              </button>
+            </>
+          )}
           {activeView === "explorer" && (
             <>
               {onNewDriveNote && currentFolderId && (
@@ -198,7 +310,12 @@ export function ExplorerApp({
               )}
               <button
                 type="button"
-                onClick={() => setCreatingFolder(true)}
+                onClick={() => {
+                  setNewFolderVisibility(
+                    currentFolder?.visibility === "public" ? "public" : "private",
+                  );
+                  setCreatingFolder(true);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 cursor-pointer"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
@@ -207,13 +324,13 @@ export function ExplorerApp({
               <button
                 type="button"
                 onClick={() => {
-                  setDroppedFile(null);
+                  setDroppedFiles([]);
                   setUploadModalOpen(true);
                 }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" />
-                Upload File
+                Upload Files
               </button>
               <button
                 type="button"
@@ -338,45 +455,86 @@ export function ExplorerApp({
             isDragging ? "ring-2 ring-inset ring-indigo-500 bg-indigo-500/5" : ""
           }`}
           onDragOver={(e) => {
-            if (activeView !== "explorer") return;
+            if (activeView !== "explorer" && activeView !== "public_drive") return;
             e.preventDefault();
             setIsDragging(true);
           }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={(e) => {
-            if (activeView !== "explorer") return;
+            if (activeView !== "explorer" && activeView !== "public_drive") return;
             e.preventDefault();
             setIsDragging(false);
-            const f = e.dataTransfer.files?.[0];
-            if (f) {
-              setDroppedFile(f);
+            const dropped = Array.from(e.dataTransfer.files ?? []);
+            if (dropped.length > 0) {
+              setDroppedFiles(dropped);
               setUploadModalOpen(true);
             }
           }}
         >
           {activeView === "explorer" && (
             <div className="p-5 space-y-4">
+              {currentFolder?.visibility === "public" && (
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3.5 py-2 text-xs text-sky-200 flex items-center gap-2">
+                  <Globe className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                  <span>
+                    <strong>Public Folder</strong> — visible on your Public PC. New uploads and
+                    notes here default to Public (you can still switch individual items to Private).
+                  </span>
+                </div>
+              )}
+
               {creatingFolder && (
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (newFolderName.trim()) {
-                      void createFolder(newFolderName.trim(), "private");
+                      void createFolder(newFolderName.trim(), newFolderVisibility);
                     }
                     setNewFolderName("");
+                    setNewFolderVisibility("private");
                     setCreatingFolder(false);
                   }}
-                  className="flex items-center gap-2 rounded-lg border border-indigo-500/40 bg-slate-900 p-3 max-w-md"
+                  className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-500/40 bg-slate-900 p-3 max-w-xl"
                 >
-                  <Folder className="h-4 w-4 text-amber-400 shrink-0" />
+                  <Folder
+                    className={`h-4 w-4 shrink-0 ${
+                      newFolderVisibility === "public" ? "text-sky-400" : "text-amber-400"
+                    }`}
+                  />
                   <input
                     type="text"
                     value={newFolderName}
                     onChange={(e) => setNewFolderName(e.target.value)}
                     placeholder="Folder name..."
                     autoFocus
-                    className="flex-1 bg-transparent text-sm text-slate-100 focus:outline-none"
+                    className="flex-1 min-w-36 bg-transparent text-sm text-slate-100 focus:outline-none"
                   />
+                  <div className="inline-flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setNewFolderVisibility("private")}
+                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 cursor-pointer ${
+                        newFolderVisibility === "private"
+                          ? "bg-slate-800 text-emerald-300 font-medium"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      <Lock className="h-3 w-3" />
+                      Private
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewFolderVisibility("public")}
+                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 cursor-pointer ${
+                        newFolderVisibility === "public"
+                          ? "bg-sky-600 text-white font-medium"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      <Globe className="h-3 w-3" />
+                      Public
+                    </button>
+                  </div>
                   <button
                     type="submit"
                     className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white cursor-pointer"
@@ -388,6 +546,7 @@ export function ExplorerApp({
                     onClick={() => {
                       setCreatingFolder(false);
                       setNewFolderName("");
+                      setNewFolderVisibility("private");
                     }}
                     className="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-400 cursor-pointer"
                   >
@@ -400,8 +559,74 @@ export function ExplorerApp({
                 <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center">
                   <p className="text-sm text-slate-300 font-medium">This folder is empty</p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Drag and drop a file here, or click Upload File / New Folder above.
+                    Drag and drop files here, or click Upload Files / New Folder above.
                   </p>
+                </div>
+              ) : driveViewMode === "grid" ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+                  {folders.map((folder) => (
+                    <div
+                      key={folder.id}
+                      onClick={() => void openFolder(folder.id)}
+                      className="group relative rounded-xl border border-slate-800/80 bg-slate-900/50 hover:bg-slate-800/70 hover:border-indigo-500/40 overflow-hidden cursor-pointer transition"
+                    >
+                      <div className="aspect-square w-full bg-slate-950/70 flex flex-col items-center justify-center gap-1.5">
+                        <Folder
+                          className={`h-10 w-10 ${
+                            folder.visibility === "public" ? "text-sky-400" : "text-amber-400"
+                          }`}
+                        />
+                        {folder.visibility === "public" && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                            <Globe className="h-2.5 w-2.5" />
+                            Public
+                          </span>
+                        )}
+                      </div>
+                      <div className="p-2.5 flex items-center justify-between gap-1">
+                        <span className="text-xs font-medium text-slate-200 truncate">
+                          {folder.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmFolderAction({ mode: "trash", folder });
+                          }}
+                          title="Move folder to Trash"
+                          className="rounded p-1 text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {files.map((file) => {
+                    const isSelected = file.id === selectedFileId;
+                    return (
+                      <button
+                        key={file.id}
+                        type="button"
+                        onClick={() => void selectFile(file.id)}
+                        className={`rounded-xl border overflow-hidden text-left transition cursor-pointer ${
+                          isSelected
+                            ? "border-indigo-500 ring-1 ring-indigo-500/60 bg-indigo-500/10"
+                            : "border-slate-800/80 bg-slate-900/50 hover:border-indigo-500/40"
+                        }`}
+                      >
+                        <DriveMediaThumbnail file={file} />
+                        <div className="p-2 space-y-0.5">
+                          <div className="text-xs font-medium text-slate-200 truncate">
+                            {file.name}
+                          </div>
+                          <div className="text-[10px] text-slate-500 flex items-center justify-between gap-1">
+                            <span className="capitalize">{file.visibility}</span>
+                            <span>{formatBytes(file.size)}</span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="rounded-xl border border-slate-800 overflow-hidden bg-slate-900/40">
@@ -424,8 +649,18 @@ export function ExplorerApp({
                           className="hover:bg-slate-800/50 transition cursor-pointer"
                         >
                           <td className="py-2.5 px-3 sm:px-4 flex items-center gap-2.5 font-medium text-slate-200">
-                            <Folder className="h-4 w-4 text-amber-400 shrink-0" />
+                            <Folder
+                              className={`h-4 w-4 shrink-0 ${
+                                folder.visibility === "public" ? "text-sky-400" : "text-amber-400"
+                              }`}
+                            />
                             <span className="truncate">{folder.name}</span>
+                            {folder.visibility === "public" && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 shrink-0">
+                                <Globe className="h-2.5 w-2.5" />
+                                Public
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-4 text-xs text-slate-400 capitalize hidden sm:table-cell">
                             {folder.visibility}
@@ -434,7 +669,20 @@ export function ExplorerApp({
                           <td className="py-2.5 px-4 text-xs text-slate-400 hidden md:table-cell">
                             {new Date(folder.updatedAt).toLocaleString()}
                           </td>
-                          <td className="py-2.5 px-3 sm:px-4 text-right text-xs text-slate-600">—</td>
+                          <td className="py-2.5 px-3 sm:px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmFolderAction({ mode: "trash", folder });
+                              }}
+                              title="Move folder to Trash"
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/70 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 px-2 py-1 text-[11px] text-slate-400 cursor-pointer"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span className="hidden sm:inline">Trash</span>
+                            </button>
+                          </td>
                         </tr>
                       ))}
 
@@ -501,6 +749,247 @@ export function ExplorerApp({
             </div>
           )}
 
+          {activeView === "public_drive" && (
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-xs text-sky-100 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-sky-400 shrink-0" />
+                  <span>
+                    <strong>Public Drive (Blossom)</strong> — everything here is unencrypted on
+                    Blossom and visible to anyone who opens your <strong>Public PC</strong>.
+                  </span>
+                </div>
+              </div>
+
+              {creatingFolder && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (newFolderName.trim()) {
+                      void createFolder(
+                        newFolderName.trim(),
+                        "public",
+                        publicTargetFolderId || vault?.rootFolderId,
+                      );
+                    }
+                    setNewFolderName("");
+                    setNewFolderVisibility("private");
+                    setCreatingFolder(false);
+                  }}
+                  className="rounded-lg border border-sky-500/40 bg-slate-900 p-3 max-w-xl space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Folder className="h-4 w-4 text-sky-400 shrink-0" />
+                    <input
+                      type="text"
+                      value={newFolderName}
+                      onChange={(e) => setNewFolderName(e.target.value)}
+                      placeholder="Public folder name..."
+                      autoFocus
+                      className="flex-1 min-w-36 bg-transparent text-sm text-slate-100 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded bg-sky-600 hover:bg-sky-500 px-3 py-1 text-xs font-medium text-white cursor-pointer"
+                    >
+                      Create
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreatingFolder(false);
+                        setNewFolderName("");
+                      }}
+                      className="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-400 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs text-slate-400">
+                    <label htmlFor="public-folder-parent" className="shrink-0">
+                      Create in:
+                    </label>
+                    <select
+                      id="public-folder-parent"
+                      value={publicTargetFolderId || vault?.rootFolderId || ""}
+                      onChange={(e) => setPublicTargetFolderId(e.target.value)}
+                      className="flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+                    >
+                      {folderPathOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </form>
+              )}
+
+              {publicFolders.length === 0 && publicFiles.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center space-y-2">
+                  <Globe className="h-7 w-7 text-sky-400/70 mx-auto" />
+                  <p className="text-sm text-slate-300 font-medium">
+                    No public Blossom files or folders yet
+                  </p>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    Click <strong>Upload Files</strong> or <strong>New Public Folder</strong>{" "}
+                    above to publish files directly to Blossom and your Public PC.
+                  </p>
+                </div>
+              ) : driveViewMode === "grid" ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+                  {publicFolders.map((folder) => (
+                    <div
+                      key={folder.id}
+                      onClick={() => void openFolder(folder.id)}
+                      className="rounded-xl border border-slate-800/80 bg-slate-900/50 hover:bg-slate-800/70 hover:border-sky-500/40 overflow-hidden cursor-pointer transition"
+                    >
+                      <div className="aspect-square w-full bg-slate-950/70 flex flex-col items-center justify-center gap-1.5">
+                        <Folder className="h-10 w-10 text-sky-400" />
+                        <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                          <Globe className="h-2.5 w-2.5" />
+                          Public
+                        </span>
+                      </div>
+                      <div className="p-2.5 flex items-center justify-between gap-1">
+                        <span className="text-xs font-medium text-slate-200 truncate">
+                          {folder.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmFolderAction({ mode: "trash", folder });
+                          }}
+                          title="Move folder to Trash"
+                          className="rounded p-1 text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {publicFiles.map((file) => {
+                    const isSelected = file.id === selectedFileId;
+                    return (
+                      <button
+                        key={file.id}
+                        type="button"
+                        onClick={() => void selectFile(file.id)}
+                        className={`rounded-xl border overflow-hidden text-left transition cursor-pointer ${
+                          isSelected
+                            ? "border-sky-500 ring-1 ring-sky-500/60 bg-sky-500/10"
+                            : "border-slate-800/80 bg-slate-900/50 hover:border-sky-500/40"
+                        }`}
+                      >
+                        <DriveMediaThumbnail file={file} />
+                        <div className="p-2 space-y-0.5">
+                          <div className="text-xs font-medium text-slate-200 truncate">
+                            {file.name}
+                          </div>
+                          <div className="text-[10px] text-slate-500 flex items-center justify-between gap-1">
+                            <span>Public</span>
+                            <span>{formatBytes(file.size)}</span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-800 overflow-hidden bg-slate-900/40">
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-slate-800 bg-slate-900/80 text-[11px] uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="py-2.5 px-3 sm:px-4 font-medium">Name</th>
+                        <th className="py-2.5 px-3 sm:px-4 font-medium hidden sm:table-cell">
+                          Location
+                        </th>
+                        <th className="py-2.5 px-3 sm:px-4 font-medium">Size</th>
+                        <th className="py-2.5 px-4 font-medium hidden md:table-cell">Modified</th>
+                        <th className="py-2.5 px-3 sm:px-4 font-medium text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {publicFolders.map((folder) => {
+                        const parentLocation = folder.parentId
+                          ? (folderPathMap.get(folder.parentId) ?? "My Drive")
+                          : "My Drive";
+                        return (
+                          <tr
+                            key={folder.id}
+                            onClick={() => void openFolder(folder.id)}
+                            className="hover:bg-slate-800/50 transition cursor-pointer"
+                          >
+                            <td className="py-2.5 px-3 sm:px-4 flex items-center gap-2.5 font-medium text-slate-200">
+                              <Folder className="h-4 w-4 text-sky-400 shrink-0" />
+                              <span className="truncate">{folder.name}</span>
+                              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 shrink-0">
+                                <Globe className="h-2.5 w-2.5" />
+                                Public
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 sm:px-4 text-xs text-slate-400 hidden sm:table-cell truncate max-w-44">
+                              {parentLocation}
+                            </td>
+                            <td className="py-2.5 px-3 sm:px-4 text-xs text-slate-500">—</td>
+                            <td className="py-2.5 px-4 text-xs text-slate-400 hidden md:table-cell">
+                              {new Date(folder.updatedAt).toLocaleString()}
+                            </td>
+                            <td className="py-2.5 px-3 sm:px-4 text-right">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmFolderAction({ mode: "trash", folder });
+                                }}
+                                title="Move folder to Trash"
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/70 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 px-2 py-1 text-[11px] text-slate-400 cursor-pointer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span className="hidden sm:inline">Trash</span>
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {publicFiles.map((file) => {
+                        const isSelected = file.id === selectedFileId;
+                        const parentLocation = folderPathMap.get(file.parentId) ?? "My Drive";
+                        return (
+                          <tr
+                            key={file.id}
+                            onClick={() => void selectFile(file.id)}
+                            className={`transition cursor-pointer ${
+                              isSelected ? "bg-sky-500/15" : "hover:bg-slate-800/50"
+                            }`}
+                          >
+                            <td className="py-2.5 px-3 sm:px-4 flex items-center gap-2.5 text-slate-200 max-w-[200px] sm:max-w-none">
+                              <FileText className="h-4 w-4 text-sky-400 shrink-0" />
+                              <span className="truncate">{file.name}</span>
+                            </td>
+                            <td className="py-2.5 px-3 sm:px-4 text-xs text-slate-400 hidden sm:table-cell truncate max-w-44">
+                              {parentLocation}
+                            </td>
+                            <td className="py-2.5 px-3 sm:px-4 text-xs text-slate-400 whitespace-nowrap">
+                              {formatBytes(file.size)}
+                            </td>
+                            <td className="py-2.5 px-4 text-xs text-slate-400 hidden md:table-cell">
+                              {new Date(file.updatedAt).toLocaleString()}
+                            </td>
+                            <td className="py-2.5 px-3 sm:px-4 text-right text-xs text-slate-600">
+                              —
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
           {activeView === "trash" && (
             <div className="p-6 space-y-4 max-w-4xl">
               <div>
@@ -509,17 +998,54 @@ export function ExplorerApp({
                   Trash
                 </h2>
                 <p className="mt-1 text-xs text-slate-400">
-                  Trashed files preserve all versions until you explicitly restore or
+                  Trashed folders and files stay here until you explicitly restore or
                   permanently delete them.
                 </p>
               </div>
 
-              {trashFiles.length === 0 ? (
+              {trashFolders.length === 0 && trashFiles.length === 0 ? (
                 <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-10 text-center text-sm text-slate-400">
                   Trash is empty.
                 </div>
               ) : (
                 <div className="space-y-2.5">
+                  {trashFolders.map((folder) => (
+                    <div
+                      key={folder.id}
+                      className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Folder
+                          className={`h-4 w-4 shrink-0 ${
+                            folder.visibility === "public" ? "text-sky-400" : "text-amber-400"
+                          }`}
+                        />
+                        <div>
+                          <div className="text-sm font-medium text-slate-200">{folder.name}</div>
+                          <div className="text-xs text-slate-500">
+                            Folder · {folder.visibility}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void restoreFolderFromTrash(folder.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs text-slate-200 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Restore
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmFolderAction({ mode: "permanent", folder })}
+                          className="rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 px-3 py-1.5 text-xs text-rose-200 cursor-pointer"
+                        >
+                          Delete Forever
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                   {trashFiles.map((file) => (
                     <div
                       key={file.id}
@@ -624,7 +1150,7 @@ export function ExplorerApp({
           )}
         </main>
 
-        {activeView === "explorer" && selectedFile && (
+        {(activeView === "explorer" || activeView === "public_drive") && selectedFile && (
           <div className="absolute md:static inset-0 md:inset-auto z-20 flex justify-end bg-slate-950/95 md:bg-transparent">
             <FileInspector
               file={selectedFile}
@@ -638,13 +1164,81 @@ export function ExplorerApp({
 
       {uploadModalOpen && (
         <UploadModal
-          initialFile={droppedFile}
+          initialFiles={droppedFiles}
+          defaultVisibility={
+            activeView === "public_drive" || currentFolder?.visibility === "public"
+              ? "public"
+              : "private"
+          }
+          folderOptions={activeView === "public_drive" ? folderPathOptions : undefined}
+          defaultFolderId={vault?.rootFolderId}
           onClose={() => {
             setUploadModalOpen(false);
-            setDroppedFile(null);
+            setDroppedFiles([]);
           }}
-          onUpload={uploadFile}
+          onUpload={uploadFiles}
         />
+      )}
+
+      {confirmFolderAction && (
+        <div
+          onClick={() => setConfirmFolderAction(null)}
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-sm w-full rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl space-y-4"
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                <Trash2 className="h-4 w-4 text-rose-400 shrink-0" />
+                {confirmFolderAction.mode === "trash"
+                  ? "Move folder to Trash?"
+                  : "Permanently delete folder?"}
+              </h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                {confirmFolderAction.mode === "trash" ? (
+                  <>
+                    Move <strong className="text-slate-200">{confirmFolderAction.folder.name}</strong>{" "}
+                    and all subfolders and files inside it to Trash? You can restore them later
+                    from Trash.
+                  </>
+                ) : (
+                  <>
+                    Permanently delete{" "}
+                    <strong className="text-slate-200">{confirmFolderAction.folder.name}</strong>{" "}
+                    and all files inside it? This issues NIP-09 and Blossom deletion requests and
+                    cannot be undone.
+                  </>
+                )}
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmFolderAction(null)}
+                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = confirmFolderAction;
+                  setConfirmFolderAction(null);
+                  if (action.mode === "trash") {
+                    void trashFolder(action.folder.id);
+                  } else {
+                    void permanentlyDeleteFolder(action.folder.id);
+                  }
+                }}
+                className="rounded-lg bg-rose-600 hover:bg-rose-500 px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer"
+              >
+                {confirmFolderAction.mode === "trash" ? "Move to Trash" : "Delete Forever"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
