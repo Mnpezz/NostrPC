@@ -1,11 +1,69 @@
-import { useState } from "react";
-import { Database, Plus, Radio } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Database, Globe, HardDrive, Lock, Plus, Radio } from "lucide-react";
+import { db } from "../../storage/database/db";
 import { useNostrPCStore } from "../../state/useNostrPCStore";
 
+function formatStorageBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 export function NetworkView() {
-  const { relays, blossomServers, addRelay, addBlossomServer } = useNostrPCStore();
+  const { vault, relays, blossomServers, allFolders, files, publicFiles, addRelay, addBlossomServer } =
+    useNostrPCStore();
   const [relayInput, setRelayInput] = useState("");
   const [blossomInput, setBlossomInput] = useState("");
+  const [storageStats, setStorageStats] = useState({
+    totalFiles: 0,
+    totalBytes: 0,
+    privateFiles: 0,
+    privateBytes: 0,
+    publicFilesCount: 0,
+    publicBytes: 0,
+  });
+
+  useEffect(() => {
+    if (!vault?.pubkey) return;
+    let cancelled = false;
+    void db.files
+      .where("pubkey")
+      .equals(vault.pubkey)
+      .toArray()
+      .then((allUserFiles) => {
+        if (cancelled) return;
+        const active = allUserFiles.filter((f) => f.status === "active");
+        let totalBytes = 0;
+        let privateFiles = 0;
+        let privateBytes = 0;
+        let publicFilesCount = 0;
+        let publicBytes = 0;
+        for (const f of active) {
+          totalBytes += f.size;
+          if (f.visibility === "public") {
+            publicFilesCount++;
+            publicBytes += f.size;
+          } else {
+            privateFiles++;
+            privateBytes += f.size;
+          }
+        }
+        setStorageStats({
+          totalFiles: active.length,
+          totalBytes,
+          privateFiles,
+          privateBytes,
+          publicFilesCount,
+          publicBytes,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [vault?.pubkey, files.length, publicFiles.length]);
+
+  const onlineBlossom = blossomServers.filter((s) => s.status === "online").length;
 
   return (
     <div className="p-6 space-y-6 max-w-4xl">
@@ -18,6 +76,50 @@ export function NetworkView() {
           enabled Blossom servers and verified by SHA-256.
         </p>
       </div>
+
+      {/* Drive Storage Summary */}
+      <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-1">
+          <div className="flex items-center gap-1.5 text-xs text-slate-400">
+            <HardDrive className="h-3.5 w-3.5 text-indigo-400" />
+            Total Drive Storage
+          </div>
+          <div className="text-lg font-semibold text-slate-100">
+            {formatStorageBytes(storageStats.totalBytes)}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            {storageStats.totalFiles} file{storageStats.totalFiles === 1 ? "" : "s"} ·{" "}
+            {allFolders.length} folder{allFolders.length === 1 ? "" : "s"}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-1">
+          <div className="flex items-center gap-1.5 text-xs text-slate-400">
+            <Lock className="h-3.5 w-3.5 text-emerald-400" />
+            Private (Encrypted)
+          </div>
+          <div className="text-lg font-semibold text-emerald-200">
+            {formatStorageBytes(storageStats.privateBytes)}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            {storageStats.privateFiles} encrypted file{storageStats.privateFiles === 1 ? "" : "s"}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-1">
+          <div className="flex items-center gap-1.5 text-xs text-slate-400">
+            <Globe className="h-3.5 w-3.5 text-sky-400" />
+            Public (Blossom)
+          </div>
+          <div className="text-lg font-semibold text-sky-200">
+            {formatStorageBytes(storageStats.publicBytes)}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            {storageStats.publicFilesCount} public file{storageStats.publicFilesCount === 1 ? "" : "s"} ·{" "}
+            {onlineBlossom}/{blossomServers.length} servers online
+          </div>
+        </div>
+      </section>
 
       {/* Nostr Relays */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">

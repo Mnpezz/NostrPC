@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { nip19 } from "nostr-tools";
+import { renderSVG } from "uqr";
 import {
   Check,
   CheckCircle2,
@@ -126,6 +127,16 @@ export function LoginScreen() {
       return `${pk.slice(0, 12)}…`;
     }
   })();
+
+  const connectQrDataUrl = useMemo(() => {
+    if (!connectSession?.uri) return null;
+    try {
+      const svg = renderSVG(connectSession.uri, { border: 2 });
+      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    } catch {
+      return null;
+    }
+  }, [connectSession?.uri]);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-slate-100 flex flex-col">
@@ -257,62 +268,73 @@ export function LoginScreen() {
           </div>
 
           {bunkerTab === "nostrconnect" && connectSession && (
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={connectSession.uri}
-                  onFocus={(e) => e.currentTarget.select()}
-                  aria-label="Nostr Connect URL"
-                  className="flex-1 min-w-64 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-[11px] text-emerald-200 focus:outline-none focus:border-emerald-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleCopyConnectUri()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 font-semibold text-white cursor-pointer"
-                >
-                  {copiedConnectUri ? (
-                    <>
-                      <Check className="h-3.5 w-3.5" />
-                      Copied!
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      Copy URL
-                    </>
-                  )}
-                </button>
-                <a
-                  href={connectSession.uri}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-1.5 font-medium text-emerald-200 transition"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  Open in Signer App
-                </a>
-                <button
-                  type="button"
-                  disabled={Boolean(busyMessage)}
-                  onClick={startFreshNostrConnect}
-                  title="Generate a fresh nostrconnect:// URL and restart listening"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-3 py-1.5 text-slate-200 cursor-pointer"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Refresh URL
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                <span className="inline-flex items-center gap-1.5 text-emerald-300/90">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-                  {busyMessage
-                    ? busyMessage
-                    : `Listening on ${connectSession.relays.length} relays for approval in Amber, Primal, or nsec.app…`}
-                </span>
-                <span>
-                  Paste or open this <code className="text-emerald-300">nostrconnect://</code> URL
-                  in your signer to connect or refresh.
-                </span>
+            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+              {connectQrDataUrl && (
+                <div className="rounded-xl bg-white p-2 shadow-lg shrink-0">
+                  <img
+                    src={connectQrDataUrl}
+                    alt="Scan with Amber, Primal, or nsec.app"
+                    className="h-32 w-32 sm:h-36 sm:w-36 block"
+                  />
+                </div>
+              )}
+              <div className="flex-1 min-w-0 w-full space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={connectSession.uri}
+                    onFocus={(e) => e.currentTarget.select()}
+                    aria-label="Nostr Connect URL"
+                    className="flex-1 min-w-56 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-[11px] text-emerald-200 focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyConnectUri()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 font-semibold text-white cursor-pointer"
+                  >
+                    {copiedConnectUri ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        Copied!
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy URL
+                      </>
+                    )}
+                  </button>
+                  <a
+                    href={connectSession.uri}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-1.5 font-medium text-emerald-200 transition"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Open in Signer App
+                  </a>
+                  <button
+                    type="button"
+                    disabled={Boolean(busyMessage)}
+                    onClick={startFreshNostrConnect}
+                    title="Generate a fresh nostrconnect:// URL and restart listening"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-3 py-1.5 text-slate-200 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Refresh URL
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span className="inline-flex items-center gap-1.5 text-emerald-300/90">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                    {busyMessage
+                      ? busyMessage
+                      : `Listening on ${connectSession.relays.length} relays for approval in Amber, Primal, or nsec.app…`}
+                  </span>
+                  <span>
+                    Scan the QR code, or open/paste this{" "}
+                    <code className="text-emerald-300">nostrconnect://</code> URL in your signer.
+                  </span>
+                </div>
               </div>
             </div>
           )}

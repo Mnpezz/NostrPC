@@ -20,10 +20,12 @@ function FolderTreeItem({
   folder,
   allFolders,
   depth,
+  onNavigate,
 }: {
   folder: FolderRecord;
   allFolders: FolderRecord[];
   depth: number;
+  onNavigate?: () => void;
 }) {
   const { currentFolderId, activeView, openFolder } = useNostrPCStore();
   const isSelected = activeView === "explorer" && currentFolderId === folder.id;
@@ -35,7 +37,10 @@ function FolderTreeItem({
     <div>
       <button
         type="button"
-        onClick={() => void openFolder(folder.id)}
+        onClick={() => {
+          void openFolder(folder.id);
+          onNavigate?.();
+        }}
         style={{ paddingLeft: `${12 + depth * 14}px` }}
         className={`w-full flex items-center gap-2 pr-3 py-1.5 rounded-md text-left text-sm transition cursor-pointer ${
           isSelected
@@ -60,13 +65,14 @@ function FolderTreeItem({
           folder={child}
           allFolders={allFolders}
           depth={depth + 1}
+          onNavigate={onNavigate}
         />
       ))}
     </div>
   );
 }
 
-export function Sidebar() {
+export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const {
     vault,
     allFolders,
@@ -85,6 +91,11 @@ export function Sidebar() {
     sharedFiles,
     groupDocs,
   } = useNostrPCStore();
+
+  const navigateView = (view: typeof activeView) => {
+    setActiveView(view);
+    onNavigate?.();
+  };
 
   const rootFolder = allFolders.find((f) => f.id === vault?.rootFolderId);
   const activeShadows = deletions.filter(
@@ -109,13 +120,18 @@ export function Sidebar() {
             />
           </div>
           {rootFolder ? (
-            <FolderTreeItem folder={rootFolder} allFolders={allFolders} depth={0} />
+            <FolderTreeItem
+              folder={rootFolder}
+              allFolders={allFolders}
+              depth={0}
+              onNavigate={onNavigate}
+            />
           ) : (
             <div className="px-2 py-1 text-xs text-slate-500">Loading tree...</div>
           )}
 
           <div
-            onClick={() => setActiveView("shared")}
+            onClick={() => navigateView("shared")}
             className={`mt-1 w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "shared"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"
@@ -148,7 +164,7 @@ export function Sidebar() {
           </div>
 
           <div
-            onClick={() => setActiveView("public_drive")}
+            onClick={() => navigateView("public_drive")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "public_drive"
                 ? "bg-sky-500/20 text-sky-100 font-medium"
@@ -172,7 +188,7 @@ export function Sidebar() {
 
           <button
             type="button"
-            onClick={() => setActiveView("notes")}
+            onClick={() => navigateView("notes")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "notes"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"
@@ -192,7 +208,7 @@ export function Sidebar() {
 
           <button
             type="button"
-            onClick={() => setActiveView("replies")}
+            onClick={() => navigateView("replies")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "replies"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"
@@ -212,7 +228,7 @@ export function Sidebar() {
 
           <button
             type="button"
-            onClick={() => setActiveView("reposts")}
+            onClick={() => navigateView("reposts")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "reposts"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"
@@ -232,7 +248,7 @@ export function Sidebar() {
 
           <button
             type="button"
-            onClick={() => setActiveView("media")}
+            onClick={() => navigateView("media")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "media"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"
@@ -257,7 +273,7 @@ export function Sidebar() {
           </div>
 
           <div
-            onClick={() => setActiveView("trash")}
+            onClick={() => navigateView("trash")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "trash"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"
@@ -280,7 +296,7 @@ export function Sidebar() {
           </div>
 
           <div
-            onClick={() => setActiveView("shadow")}
+            onClick={() => navigateView("shadow")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "shadow"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"
@@ -303,7 +319,7 @@ export function Sidebar() {
           </div>
 
           <div
-            onClick={() => setActiveView("network")}
+            onClick={() => navigateView("network")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "network"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"
@@ -324,7 +340,7 @@ export function Sidebar() {
           </div>
 
           <div
-            onClick={() => setActiveView("conflicts")}
+            onClick={() => navigateView("conflicts")}
             className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-sm transition cursor-pointer ${
               activeView === "conflicts"
                 ? "bg-indigo-500/20 text-indigo-200 font-medium"

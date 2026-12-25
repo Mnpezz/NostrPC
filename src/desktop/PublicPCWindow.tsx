@@ -1,12 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
+import { nip19 } from "nostr-tools";
 import {
+  Check,
   ChevronRight,
   Download,
+  Eye,
   FileText,
   Folder,
   Image as ImageIcon,
+  LayoutGrid,
+  Link2,
+  List,
   Monitor,
   RefreshCw,
+  X,
 } from "lucide-react";
 import {
   fetchPublicPC,
@@ -14,6 +21,9 @@ import {
   getProfileLabel,
   type PublicPCData,
 } from "../nostr/social/contacts";
+import { DEFAULT_BLOSSOM_SERVERS, DEFAULT_RELAYS } from "../core/filesystem";
+import { NostrToolsRelayTransport } from "../nostr/relays";
+import { BlossomClient } from "../blossom";
 import type { FilePayload, FolderPayload } from "../core/types";
 import type { NostrMediaItem } from "../nostr/social/feed";
 import { useNostrPCStore } from "../state/useNostrPCStore";
@@ -23,6 +33,31 @@ interface PublicPCWindowProps {
   onOpenMedia?: (item: NostrMediaItem) => void;
 }
 
+function isPublicImage(file: Pick<FilePayload, "mimeType" | "name">): boolean {
+  return (
+    file.mimeType.startsWith("image/") ||
+    /\.(?:png|jpe?g|gif|webp|avif|svg|bmp)$/i.test(file.name)
+  );
+}
+
+function isPublicVideo(file: Pick<FilePayload, "mimeType" | "name">): boolean {
+  return (
+    file.mimeType.startsWith("video/") || /\.(?:mp4|webm|mov|m4v|ogv)$/i.test(file.name)
+  );
+}
+
+export function buildPublicPCShareUrl(pubkey: string): string {
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : "https://nostrpc.vercel.app";
+  let identifier = pubkey;
+  try {
+    identifier = nip19.npubEncode(pubkey);
+  } catch {
+    // keep hex fallback
+  }
+  return `${origin}/?pc=${encodeURIComponent(identifier)}`;
+}
+
 export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProps) {
   const { transport, relaySync, blossomClient, blossomServers, blossomManager, vault } =
     useNostrPCStore();
@@ -30,28 +65,42 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
   const [data, setData] = useState<PublicPCData | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<"drive" | "notes" | "media">("drive");
+  const [driveMode, setDriveMode] = useState<"list" | "grid">("list");
   const [currentPublicFolderId, setCurrentPublicFolderId] = useState<string | null>(null);
   const [readingNoteId, setReadingNoteId] = useState<string | null>(null);
+  const [previewFile, setPreviewFile] = useState<{ file: FilePayload; url: string } | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
-    if (!transport || !relaySync || !vault) return;
     setLoading(true);
     setError(null);
+    let tempTransport: NostrToolsRelayTransport | null = null;
     try {
-      const relays = (await relaySync.getReadRelays(vault.pubkey)).map((r) => r.url);
-      const bUrls = blossomServers.map((s) => s.url);
+      const effectiveTransport =
+        transport ?? (tempTransport = new NostrToolsRelayTransport());
+      const relays =
+        relaySync && vault
+          ? (await relaySync.getReadRelays(vault.pubkey)).map((r) => r.url)
+          : DEFAULT_RELAYS;
+      const effectiveBlossom = blossomClient ?? new BlossomClient();
+      const bUrls =
+        blossomServers.length > 0
+          ? blossomServers.map((s) => s.url)
+          : DEFAULT_BLOSSOM_SERVERS;
+
       const res = await fetchPublicPC(
         targetPubkey,
-        transport,
+        effectiveTransport,
         relays,
-        blossomClient ?? undefined,
+        effectiveBlossom,
         bUrls,
       );
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      tempTransport?.close();
       setLoading(false);
     }
   };
@@ -59,6 +108,7 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
   useEffect(() => {
     setCurrentPublicFolderId(null);
     setReadingNoteId(null);
+    setPreviewFile(null);
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetPubkey]);
@@ -96,19 +146,33 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
     };
   }, [data, currentPublicFolderId]);
 
+  const getPublicFileUrl = (file: FilePayload): string | null => {
+    if (!data) return null;
+    const ver = data.versions.get(file.currentVersionId);
+    if (!ver) return null;
+    const server = (ver.blossomServers[0] ?? DEFAULT_BLOSSOM_SERVERS[0]).replace(/\/+$/, "");
+    return `${server}/${ver.blobSha256}`;
+  };
+
   const handleDownloadPublicFile = async (file: FilePayload) => {
-    if (!data || !blossomManager) return;
+    if (!data) return;
     const ver = data.versions.get(file.currentVersionId);
     if (!ver) {
       setError("Version metadata not found for this public file");
       return;
     }
     try {
-      const bytes = await blossomManager.downloadVerified(
-        ver.blobSha256,
-        ver.blossomServers,
-      );
-      const blob = new Blob([bytes], { type: file.mimeType });
+      let bytes: Uint8Array;
+      if (blossomManager) {
+        bytes = await blossomManager.downloadVerified(ver.blobSha256, ver.blossomServers);
+      } else {
+        const directUrl = getPublicFileUrl(file);
+        if (!directUrl) throw new Error("No Blossom server available for this file");
+        const resp = await fetch(directUrl);
+        if (!resp.ok) throw new Error(`Download failed (${resp.status})`);
+        bytes = new Uint8Array(await resp.arrayBuffer());
+      }
+      const blob = new Blob([bytes as BlobPart], { type: file.mimeType });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -119,6 +183,17 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
       URL.revokeObjectURL(url);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyShareLink = async () => {
+    const shareUrl = buildPublicPCShareUrl(targetPubkey);
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      window.prompt("Copy Public PC link:", shareUrl);
     }
   };
 
@@ -151,7 +226,7 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-xs">
             <button
               type="button"
@@ -181,6 +256,54 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
               Media ({data?.media.length ?? 0})
             </button>
           </div>
+
+          {tab === "drive" && (
+            <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5">
+              <button
+                type="button"
+                onClick={() => setDriveMode("list")}
+                title="List view"
+                className={`rounded-md p-1.5 cursor-pointer ${
+                  driveMode === "list"
+                    ? "bg-slate-800 text-slate-100"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <List className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setDriveMode("grid")}
+                title="Photo / Grid view"
+                className={`rounded-md p-1.5 cursor-pointer ${
+                  driveMode === "grid"
+                    ? "bg-slate-800 text-slate-100"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handleCopyShareLink()}
+            title="Copy shareable Public PC link"
+            className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 py-1.5 text-xs text-sky-200 cursor-pointer"
+          >
+            {copiedLink ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                Copied!
+              </>
+            ) : (
+              <>
+                <Link2 className="h-3.5 w-3.5" />
+                Share Link
+              </>
+            )}
+          </button>
 
           <button
             type="button"
@@ -256,6 +379,71 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
                 <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center text-xs text-slate-400">
                   This public folder is empty.
                 </div>
+              ) : driveMode === "grid" ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                  {visibleFolders.map((folder) => (
+                    <button
+                      key={folder.id}
+                      type="button"
+                      onClick={() => setCurrentPublicFolderId(folder.id)}
+                      className="rounded-xl border border-slate-800 bg-slate-900/60 hover:border-sky-500/50 overflow-hidden text-left cursor-pointer transition"
+                    >
+                      <div className="aspect-square bg-slate-950/80 flex items-center justify-center">
+                        <Folder className="h-10 w-10 text-sky-400" />
+                      </div>
+                      <div className="p-2 text-xs font-medium text-slate-200 truncate">
+                        {folder.name}
+                      </div>
+                    </button>
+                  ))}
+                  {visibleFiles.map((file) => {
+                    const directUrl = getPublicFileUrl(file);
+                    const isImg = isPublicImage(file);
+                    const isVid = isPublicVideo(file);
+                    return (
+                      <div
+                        key={file.id}
+                        className="rounded-xl border border-slate-800 bg-slate-900/60 hover:border-indigo-500/40 overflow-hidden flex flex-col"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (directUrl && (isImg || isVid)) {
+                              setPreviewFile({ file, url: directUrl });
+                            } else {
+                              void handleDownloadPublicFile(file);
+                            }
+                          }}
+                          className="aspect-square bg-slate-950 flex items-center justify-center overflow-hidden cursor-pointer"
+                        >
+                          {isImg && directUrl ? (
+                            <img
+                              src={directUrl}
+                              alt={file.name}
+                              loading="lazy"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : isVid ? (
+                            <ImageIcon className="h-8 w-8 text-sky-400" />
+                          ) : (
+                            <FileText className="h-8 w-8 text-indigo-400" />
+                          )}
+                        </button>
+                        <div className="p-2 flex items-center justify-between gap-1.5">
+                          <span className="text-xs text-slate-200 truncate">{file.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadPublicFile(file)}
+                            title="Download"
+                            className="rounded p-1 text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer shrink-0"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
                 <>
                   {visibleFolders.map((folder) => (
@@ -272,25 +460,53 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
                       <ChevronRight className="h-4 w-4 text-slate-500 shrink-0" />
                     </button>
                   ))}
-                  {visibleFiles.map((file) => (
-                    <div
-                      key={file.id}
-                      className="rounded-lg border border-slate-800 bg-slate-900/50 px-3.5 py-2.5 flex items-center justify-between gap-3 text-sm"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <FileText className="h-4 w-4 text-indigo-400 shrink-0" />
-                        <span className="truncate text-slate-200">{file.name}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleDownloadPublicFile(file)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs text-slate-200 cursor-pointer shrink-0"
+                  {visibleFiles.map((file) => {
+                    const directUrl = getPublicFileUrl(file);
+                    const previewable = Boolean(
+                      directUrl && (isPublicImage(file) || isPublicVideo(file)),
+                    );
+                    return (
+                      <div
+                        key={file.id}
+                        className="rounded-lg border border-slate-800 bg-slate-900/50 px-3.5 py-2.5 flex items-center justify-between gap-3 text-sm"
                       >
-                        <Download className="h-3.5 w-3.5" />
-                        Download
-                      </button>
-                    </div>
-                  ))}
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {isPublicImage(file) && directUrl ? (
+                            <img
+                              src={directUrl}
+                              alt={file.name}
+                              loading="lazy"
+                              onClick={() => setPreviewFile({ file, url: directUrl })}
+                              className="h-8 w-8 rounded object-cover border border-slate-700 cursor-pointer shrink-0"
+                            />
+                          ) : (
+                            <FileText className="h-4 w-4 text-indigo-400 shrink-0" />
+                          )}
+                          <span className="truncate text-slate-200">{file.name}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {previewable && directUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewFile({ file, url: directUrl })}
+                              className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 py-1 text-xs text-indigo-200 cursor-pointer"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              View
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadPublicFile(file)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs text-slate-200 cursor-pointer"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            Download
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </>
               )}
             </div>
@@ -353,7 +569,13 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
               <button
                 key={item.id}
                 type="button"
-                onClick={() => onOpenMedia?.(item)}
+                onClick={() => {
+                  if (onOpenMedia) {
+                    onOpenMedia(item);
+                  } else {
+                    window.open(item.url, "_blank", "noopener,noreferrer");
+                  }
+                }}
                 className="rounded-xl border border-slate-800 bg-slate-900/60 hover:border-indigo-500/50 overflow-hidden text-left cursor-pointer"
               >
                 <div className="aspect-square bg-slate-950 flex items-center justify-center overflow-hidden">
@@ -374,6 +596,57 @@ export function PublicPCWindow({ targetPubkey, onOpenMedia }: PublicPCWindowProp
           </div>
         )}
       </div>
+
+      {previewFile && (
+        <div
+          onClick={() => setPreviewFile(null)}
+          className="fixed inset-0 z-[10000] bg-black/90 backdrop-blur-sm flex flex-col items-center justify-center p-4 gap-3"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-4xl flex items-center justify-between gap-2 text-xs text-slate-200"
+          >
+            <span className="truncate font-medium">{previewFile.file.name}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleDownloadPublicFile(previewFile.file)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3 py-1.5 text-slate-200 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewFile(null)}
+                className="rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-slate-200 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-[82dvh] flex items-center justify-center"
+          >
+            {isPublicVideo(previewFile.file) ? (
+              <video
+                src={previewFile.url}
+                controls
+                autoPlay
+                playsInline
+                className="max-w-full max-h-[82dvh] rounded-lg bg-black shadow-2xl"
+              />
+            ) : (
+              <img
+                src={previewFile.url}
+                alt={previewFile.file.name}
+                className="max-w-full max-h-[82dvh] object-contain rounded-lg shadow-2xl"
+              />
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

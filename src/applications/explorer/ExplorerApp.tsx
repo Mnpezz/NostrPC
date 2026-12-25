@@ -12,6 +12,7 @@ import {
   FolderPlus,
   Globe,
   LayoutGrid,
+  Link2,
   List,
   Lock,
   LogOut,
@@ -19,6 +20,7 @@ import {
   PanelLeft,
   RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
   Upload,
   Users,
@@ -29,6 +31,7 @@ import { Sidebar } from "./Sidebar";
 import { FileInspector } from "./FileInspector";
 import { UploadModal } from "./UploadModal";
 import { DriveMediaThumbnail } from "./DriveMediaPreview";
+import { buildPublicPCShareUrl } from "../../desktop/PublicPCWindow";
 import type { NostrMediaItem, NostrNoteItem } from "../../nostr/social/feed";
 import type { GroupDocItem } from "../../core/sharing/groupDocs";
 import type { SharedFileItem } from "../../core/sharing/sharing";
@@ -108,12 +111,46 @@ export function ExplorerApp({
   const [newFolderVisibility, setNewFolderVisibility] = useState<"private" | "public">("private");
   const [publicTargetFolderId, setPublicTargetFolderId] = useState<string>("");
   const [driveViewMode, setDriveViewMode] = useState<"list" | "grid">("list");
+  const [driveSearch, setDriveSearch] = useState("");
+  const [driveSort, setDriveSort] = useState<"name" | "newest" | "size">("name");
+  const [copiedPublicPCLink, setCopiedPublicPCLink] = useState(false);
   const [confirmFolderAction, setConfirmFolderAction] = useState<{
     mode: "trash" | "permanent";
     folder: FolderRecord;
   } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [copiedNpub, setCopiedNpub] = useState(false);
+
+  const { filteredFolders, filteredFiles, filteredPublicFolders, filteredPublicFiles } =
+    useMemo(() => {
+      const q = driveSearch.trim().toLowerCase();
+      const matchFolder = (f: FolderRecord) => !q || f.name.toLowerCase().includes(q);
+      const matchFile = (f: FileRecord) =>
+        !q ||
+        f.name.toLowerCase().includes(q) ||
+        f.tags.some((t) => t.toLowerCase().includes(q));
+
+      const sortFolders = (list: FolderRecord[]) =>
+        [...list].sort((a, b) =>
+          driveSort === "newest"
+            ? b.updatedAt - a.updatedAt
+            : a.name.localeCompare(b.name),
+        );
+
+      const sortFiles = (list: FileRecord[]) =>
+        [...list].sort((a, b) => {
+          if (driveSort === "newest") return b.updatedAt - a.updatedAt;
+          if (driveSort === "size") return b.size - a.size;
+          return a.name.localeCompare(b.name);
+        });
+
+      return {
+        filteredFolders: sortFolders(folders.filter(matchFolder)),
+        filteredFiles: sortFiles(files.filter(matchFile)),
+        filteredPublicFolders: sortFolders(publicFolders.filter(matchFolder)),
+        filteredPublicFiles: sortFiles(publicFiles.filter(matchFile)),
+      };
+    }, [driveSearch, driveSort, files, folders, publicFiles, publicFolders]);
 
   const currentFolder = useMemo(
     () => allFolders.find((f) => f.id === currentFolderId) ?? null,
@@ -445,19 +482,14 @@ export function ExplorerApp({
               onClick={() => setSidebarOpen(false)}
               className="md:hidden fixed inset-0 z-20 bg-black/50 backdrop-blur-[1px]"
             />
-            <div
-              onClick={(e) => {
-                if (
-                  typeof window !== "undefined" &&
-                  window.innerWidth < 768 &&
-                  (e.target as HTMLElement).closest("button")
-                ) {
-                  setSidebarOpen(false);
-                }
-              }}
-              className="absolute md:static inset-y-0 left-0 z-30 flex h-full"
-            >
-              <Sidebar />
+            <div className="absolute md:static inset-y-0 left-0 z-30 flex h-full">
+              <Sidebar
+                onNavigate={() => {
+                  if (typeof window !== "undefined" && window.innerWidth < 768) {
+                    setSidebarOpen(false);
+                  }
+                }}
+              />
             </div>
           </>
         )}
@@ -567,6 +599,36 @@ export function ExplorerApp({
                 </form>
               )}
 
+              {(folders.length > 0 || files.length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative flex-1 min-w-44 max-w-xs">
+                    <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2" />
+                    <input
+                      type="text"
+                      value={driveSearch}
+                      onChange={(e) => setDriveSearch(e.target.value)}
+                      placeholder="Search files & folders..."
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900/90 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5 text-xs text-slate-400">
+                    <span>Sort:</span>
+                    <select
+                      value={driveSort}
+                      onChange={(e) =>
+                        setDriveSort(e.target.value as "name" | "newest" | "size")
+                      }
+                      aria-label="Sort Drive items"
+                      className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                    >
+                      <option value="name">Name</option>
+                      <option value="newest">Newest</option>
+                      <option value="size">Largest</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
               {folders.length === 0 && files.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center">
                   <p className="text-sm text-slate-300 font-medium">This folder is empty</p>
@@ -574,9 +636,13 @@ export function ExplorerApp({
                     Drag and drop files here, or click Upload Files / New Folder above.
                   </p>
                 </div>
+              ) : filteredFolders.length === 0 && filteredFiles.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center text-xs text-slate-400">
+                  No files or folders match &ldquo;{driveSearch}&rdquo;.
+                </div>
               ) : driveViewMode === "grid" ? (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-                  {folders.map((folder) => (
+                  {filteredFolders.map((folder) => (
                     <div
                       key={folder.id}
                       onClick={() => void openFolder(folder.id)}
@@ -613,7 +679,7 @@ export function ExplorerApp({
                       </div>
                     </div>
                   ))}
-                  {files.map((file) => {
+                  {filteredFiles.map((file) => {
                     const isSelected = file.id === selectedFileId;
                     return (
                       <button
@@ -653,7 +719,7 @@ export function ExplorerApp({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
-                      {folders.map((folder) => (
+                      {filteredFolders.map((folder) => (
                         <tr
                           key={folder.id}
                           onDoubleClick={() => void openFolder(folder.id)}
@@ -698,7 +764,7 @@ export function ExplorerApp({
                         </tr>
                       ))}
 
-                      {files.map((file) => {
+                      {filteredFiles.map((file) => {
                         const isSelected = file.id === selectedFileId;
                         const VisIcon =
                           file.visibility === "private"
@@ -771,6 +837,34 @@ export function ExplorerApp({
                     Blossom and visible to anyone who opens your <strong>Public PC</strong>.
                   </span>
                 </div>
+                {vault?.pubkey && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const shareUrl = buildPublicPCShareUrl(vault.pubkey);
+                      try {
+                        await navigator.clipboard.writeText(shareUrl);
+                        setCopiedPublicPCLink(true);
+                        setTimeout(() => setCopiedPublicPCLink(false), 2000);
+                      } catch {
+                        window.prompt("Copy your Public PC link:", shareUrl);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/20 hover:bg-sky-500/30 px-2.5 py-1 text-xs font-medium text-sky-100 cursor-pointer shrink-0"
+                  >
+                    {copiedPublicPCLink ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-300" />
+                        Copied Public PC Link!
+                      </>
+                    ) : (
+                      <>
+                        <Link2 className="h-3.5 w-3.5" />
+                        Copy Public PC Link
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
 
               {creatingFolder && (
@@ -837,6 +931,36 @@ export function ExplorerApp({
                 </form>
               )}
 
+              {(publicFolders.length > 0 || publicFiles.length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative flex-1 min-w-44 max-w-xs">
+                    <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2" />
+                    <input
+                      type="text"
+                      value={driveSearch}
+                      onChange={(e) => setDriveSearch(e.target.value)}
+                      placeholder="Search public files & folders..."
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900/90 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5 text-xs text-slate-400">
+                    <span>Sort:</span>
+                    <select
+                      value={driveSort}
+                      onChange={(e) =>
+                        setDriveSort(e.target.value as "name" | "newest" | "size")
+                      }
+                      aria-label="Sort Public Drive items"
+                      className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+                    >
+                      <option value="name">Name</option>
+                      <option value="newest">Newest</option>
+                      <option value="size">Largest</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
               {publicFolders.length === 0 && publicFiles.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center space-y-2">
                   <Globe className="h-7 w-7 text-sky-400/70 mx-auto" />
@@ -848,9 +972,13 @@ export function ExplorerApp({
                     above to publish files directly to Blossom and your Public PC.
                   </p>
                 </div>
+              ) : filteredPublicFolders.length === 0 && filteredPublicFiles.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center text-xs text-slate-400">
+                  No public items match &ldquo;{driveSearch}&rdquo;.
+                </div>
               ) : driveViewMode === "grid" ? (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-                  {publicFolders.map((folder) => (
+                  {filteredPublicFolders.map((folder) => (
                     <div
                       key={folder.id}
                       onClick={() => void openFolder(folder.id)}
@@ -881,7 +1009,7 @@ export function ExplorerApp({
                       </div>
                     </div>
                   ))}
-                  {publicFiles.map((file) => {
+                  {filteredPublicFiles.map((file) => {
                     const isSelected = file.id === selectedFileId;
                     return (
                       <button
@@ -923,7 +1051,7 @@ export function ExplorerApp({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
-                      {publicFolders.map((folder) => {
+                      {filteredPublicFolders.map((folder) => {
                         const parentLocation = folder.parentId
                           ? (folderPathMap.get(folder.parentId) ?? "My Drive")
                           : "My Drive";
@@ -965,7 +1093,7 @@ export function ExplorerApp({
                           </tr>
                         );
                       })}
-                      {publicFiles.map((file) => {
+                      {filteredPublicFiles.map((file) => {
                         const isSelected = file.id === selectedFileId;
                         const parentLocation = folderPathMap.get(file.parentId) ?? "My Drive";
                         return (
